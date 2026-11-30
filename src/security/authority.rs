@@ -10,7 +10,8 @@ use zeroize::Zeroizing;
 use super::{
     audit::{Audit, Event, Kind},
     channel::{
-        Ack, Control, FRESH_MS, Identity, Lease, Mode, Owner, Report, Status, fresh, now, revision,
+        Ack, Control, FRESH_MS, Identity, Lease, Mode, Owner, Report, Status, awake_ms, elapsed_ms,
+        fresh, revision,
     },
     guard::Guard,
     policy::{Policy, Risk, Snapshot, Store},
@@ -113,7 +114,8 @@ impl Authority {
         let mut active = Active {
             control: Control {
                 sequence: 0,
-                time_ms: 0,
+                issued_elapsed_ms: 0,
+                heartbeat_ms: 0,
                 mode,
                 revision: revision(&saved.policy)?,
                 policy: saved.policy.clone(),
@@ -126,7 +128,7 @@ impl Authority {
             saved,
             reports: Vec::new(),
             received: HashMap::new(),
-            verified_ms: now(),
+            verified_ms: elapsed_ms(),
             ack_offset: 0,
         };
         active.publish()?;
@@ -267,7 +269,7 @@ impl Authority {
         self.audit
             .append(Event::new(Kind::AuthorizationGranted, Risk::High, 1)?)?;
         active.control.lease.revoke()?;
-        active.control.lease.deadline_ms = now()
+        active.control.lease.deadline_ms = elapsed_ms()
             .checked_add(u64::from(minutes) * 60_000)
             .ok_or_else(|| anyhow::anyhow!(UNCONFIRMED))?;
         if active.publish().is_err() {
@@ -337,7 +339,7 @@ impl Active {
             .filter(|report| report.status != Status::Closed);
         let ready = |report: &Report| {
             report.status == Status::Ready
-                && fresh(report.time_ms, FRESH_MS)
+                && fresh(report.heartbeat_ms, FRESH_MS)
                 && report.revision == self.control.revision
                 && report.generation == self.control.lease.generation
                 && report.recovery == self.control.recovery
@@ -357,12 +359,12 @@ impl Active {
     }
 
     fn update(&mut self, store: &Store, audit: &Audit) -> Result<()> {
-        if !fresh(self.verified_ms, 1000) {
+        if elapsed_ms().saturating_sub(self.verified_ms) > 1000 {
             ensure!(
                 store.load()?.revision == self.saved.revision,
                 "SECURITY_EXTERNAL_CHANGE"
             );
-            self.verified_ms = now();
+            self.verified_ms = elapsed_ms();
         }
         let lost = self.collect(audit)?;
         ensure!(!lost, "SECURITY_AUDIT_LOST");
@@ -382,7 +384,7 @@ impl Active {
                     .iter()
                     .filter(|report| report.status != Status::Closed);
                 let ready = |report: &Report| {
-                    report.status == Status::Ready && fresh(report.time_ms, FRESH_MS)
+                    report.status == Status::Ready && fresh(report.heartbeat_ms, FRESH_MS)
                 };
                 ensure!(
                     live.next().is_some_and(ready) && live.all(ready),
@@ -401,7 +403,7 @@ impl Active {
         for (slot, report) in &reports {
             ensure!(
                 report.mode == self.control.mode
-                    && report.time_ms <= now()
+                    && report.heartbeat_ms <= awake_ms()
                     && observed.insert(report.identity),
                 "SECURITY_REPORT_REPLACED"
             );
@@ -471,7 +473,7 @@ impl Active {
         }
         self.reports = reports.iter().map(|(_, row)| row.clone()).collect();
         for (slot, report) in &reports {
-            if (report.status == Status::Closed || !fresh(report.time_ms, FRESH_MS * 2))
+            if (report.status == Status::Closed || !fresh(report.heartbeat_ms, FRESH_MS * 2))
                 && self.owner.retire(*slot, report)?
             {
                 // A retired run should not cause a stale diagnostic after its events are persisted.
@@ -523,6 +525,64 @@ mod tests {
     use super::*;
 
     #[test]
+    fn suspend_preserves_heartbeats_but_expires_host_lease() {
+        // Exercise both wake orders. Each thread has its own simulated suspend interval.
+        for desktop_first in [true, false] {
+            std::thread::spawn(move || {
+                let directory = tempfile::tempdir().unwrap();
+                let mut authority = Authority::new(directory.path().to_owned());
+                let mut policy = Policy::default();
+                policy.enabled = true;
+                policy.host_authorization = true;
+                authority.save(policy, "").unwrap();
+                let descriptor = authority.begin(Mode::HostControl).unwrap();
+                let mut runtime = super::super::Runtime::attach(
+                    directory.path().to_owned(),
+                    &descriptor,
+                    Mode::HostControl,
+                )
+                .unwrap();
+                authority.tick();
+                authority
+                    .grant(1, authority.grant_target().unwrap())
+                    .unwrap();
+                runtime.heartbeat();
+                assert!(runtime.prepare_host_action().is_ok());
+
+                super::super::channel::SUSPENDED_MS.set(12 * 60 * 60 * 1000);
+                if desktop_first {
+                    authority.tick();
+                }
+                runtime.heartbeat();
+                authority.tick();
+                runtime.heartbeat();
+                authority.tick();
+                let view = authority.view();
+                assert!(matches!(view.effective, Effective::Confirmed));
+                assert_eq!(view.reports.len(), 1);
+                assert!(!view.reports[0].host_authorized);
+                assert_eq!(view.lease.deadline_ms, 0);
+                assert!(runtime.prepare_host_action().is_err());
+                assert!(!matches!(
+                    runtime.protect(|| Ok(serde_json::json!({"ok": true}))),
+                    super::super::Output::Block
+                ));
+                let events = authority.audit.load().unwrap();
+                assert_eq!(
+                    events
+                        .iter()
+                        .filter(|r| r.event.kind == Kind::AuthorizationExpired)
+                        .count(),
+                    1
+                );
+                assert!(!events.iter().any(|r| r.event.kind == Kind::ChannelFailed));
+            })
+            .join()
+            .unwrap();
+        }
+    }
+
+    #[test]
     fn reconnect_cannot_adopt_an_external_policy_change_while_the_desktop_is_open() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().to_owned();
@@ -563,7 +623,8 @@ mod tests {
         let target = authority.grant_target().unwrap();
         authority.grant(1, target).unwrap();
         runtime.heartbeat();
-        authority.active.as_mut().unwrap().control.lease.deadline_ms = now().saturating_sub(1);
+        authority.active.as_mut().unwrap().control.lease.deadline_ms =
+            elapsed_ms().saturating_sub(1);
         authority.tick();
         runtime.heartbeat();
         authority.tick();

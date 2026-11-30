@@ -1,7 +1,7 @@
 Third-party Cargo dependency licenses
 MCP-Local Rust desktop build for Windows x64 (GNU and MSVC) with default features.
-Cargo.toml SHA-256 (LF): 515d52b954aabc7b88b1dd04ec8716080d8916b7b20870a8890c75246aebf403
-Cargo.lock SHA-256 (LF): 44164f388647ae515d46347b54a0e93d31dd25b6d8c286aa0caf4524e485af25
+Cargo.toml SHA-256 (LF): b795e138fba4e3136e1283b0fe527bb7fb6af4b284c94fc2ca3695b03a7c2e3c
+Cargo.lock SHA-256 (LF): 2aae16aa23847cee1f13f84269c10cf71f7ce4907c39af3edb15a1f27de3251d
 
 Dependencies and declared licenses
 Slint is distributed under its royalty-free application license. The app includes the AboutSlint widget.

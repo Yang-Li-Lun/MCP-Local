@@ -61,3 +61,5 @@ tempfile = "3"
 [patch.crates-io]
 # Slint 1.19.0 with Windows glyph hinting and light-text coverage correction.
 i-slint-renderer-software = { path = "vendor/slint-software-renderer" }
+# Release winit's window-state lock before calling the Windows taskbar.
+winit = { path = "vendor/winit" }

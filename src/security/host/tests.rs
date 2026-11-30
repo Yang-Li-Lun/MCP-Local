@@ -10,7 +10,7 @@ use super::*;
 use crate::security::{
     audit::Audit,
     authority::Authority,
-    channel::{Lease, Owner, now, revision},
+    channel::{Lease, Owner, elapsed_ms, revision},
     policy::Policy,
 };
 use windows_sys::Win32::System::{
@@ -106,11 +106,12 @@ fn expiry_terminates_or_finishes_existing_sessions_by_policy_and_fault_terminate
         let mut owner = Owner::create().unwrap();
         let lease = Lease {
             generation: 1,
-            deadline_ms: now() + 800,
+            deadline_ms: elapsed_ms() + 800,
         };
         let mut frame = Control {
             sequence: 0,
-            time_ms: 0,
+            issued_elapsed_ms: 0,
+            heartbeat_ms: 0,
             revision: revision(&policy).unwrap(),
             policy,
             mode: Mode::HostControl,
@@ -130,7 +131,7 @@ fn expiry_terminates_or_finishes_existing_sessions_by_policy_and_fault_terminate
         let session = runtime.begin_host_session(permit).unwrap();
         let input = runtime.prepare_host_action().unwrap();
         assert!(!session.cancellation().is_cancelled());
-        let remaining = lease.deadline_ms.saturating_sub(now());
+        let remaining = lease.deadline_ms.saturating_sub(elapsed_ms());
         thread::sleep(Duration::from_millis(remaining + 25));
         runtime.heartbeat();
         assert_eq!(session.cancellation().is_cancelled(), should_cancel);

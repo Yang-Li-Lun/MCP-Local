@@ -544,7 +544,7 @@ pub(super) fn reflect(ui: &Desktop, authority: &Shared) {
                 Mode::HostControl => "主機控制",
             };
             let status = if report.status != Status::Closed
-                && !channel::fresh(report.time_ms, channel::FRESH_MS)
+                && !channel::fresh(report.heartbeat_ms, channel::FRESH_MS)
             {
                 "逾時"
             } else {

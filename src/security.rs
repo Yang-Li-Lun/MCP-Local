@@ -430,7 +430,7 @@ impl Managed {
         self.client.report(&mut Report {
             identity: self.client.identity,
             sequence: 0,
-            time_ms: 0,
+            heartbeat_ms: 0,
             mode: self.control.mode,
             status,
             revision: revision.into(),

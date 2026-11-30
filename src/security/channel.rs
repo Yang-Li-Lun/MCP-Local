@@ -6,7 +6,9 @@ use ed25519_dalek::{Signer, SigningKey};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
-use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::System::{
+    SystemInformation::GetTickCount64, WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
+};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
@@ -18,6 +20,7 @@ use super::{audit::Event, policy::Policy, storage};
 
 pub const ENV_NAME: &str = "MCP_LOCAL_RUST_SECURITY_CHANNEL";
 pub const FRESH_MS: u64 = 3000;
+const CHANNEL_VERSION: u8 = 2;
 pub const EVENTS: usize = 128;
 const SLOTS: usize = 9;
 const SLOT_BYTES: usize = 64 * 1024;
@@ -28,12 +31,30 @@ const UNAVAILABLE: &str = "SECURITY_CHANNEL_UNCONFIRMED：本機通訊無法確�
 const STALE: &str = "SECURITY_CHANNEL_STALE：本機通訊逾時或序號倒退。";
 pub(super) type Identity = [u8; 16];
 
-pub fn now() -> u64 {
-    unsafe { GetTickCount64() }
+pub(super) fn elapsed_ms() -> u64 {
+    let elapsed = unsafe { GetTickCount64() };
+    #[cfg(test)]
+    let elapsed = elapsed + SUSPENDED_MS.get();
+    elapsed
 }
 
-pub fn fresh(time: u64, limit: u64) -> bool {
-    now().checked_sub(time).is_some_and(|age| age <= limit)
+#[cfg(test)]
+thread_local! {
+    pub(super) static SUSPENDED_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+// Both processes stop sending heartbeats during system sleep. Lease deadlines
+// use elapsed_ms() so sleeping cannot extend an authorization.
+pub(super) fn awake_ms() -> u64 {
+    let mut ticks_100ns = 0;
+    unsafe { QueryUnbiasedInterruptTimePrecise(&mut ticks_100ns) };
+    ticks_100ns / 10_000
+}
+
+pub fn fresh(heartbeat_ms: u64, limit: u64) -> bool {
+    awake_ms()
+        .checked_sub(heartbeat_ms)
+        .is_some_and(|age| age <= limit)
 }
 
 pub fn revision(policy: &Policy) -> Result<String> {
@@ -58,7 +79,7 @@ pub struct Lease {
 
 impl Lease {
     pub fn remaining(self) -> u64 {
-        self.deadline_ms.saturating_sub(now()).div_ceil(1000)
+        self.deadline_ms.saturating_sub(elapsed_ms()).div_ceil(1000)
     }
 
     #[cfg(any(feature = "desktop", test))]
@@ -83,7 +104,8 @@ pub struct Ack {
 #[serde(deny_unknown_fields)]
 pub struct Control {
     pub sequence: u64,
-    pub time_ms: u64,
+    pub issued_elapsed_ms: u64,
+    pub heartbeat_ms: u64,
     pub policy: Policy,
     pub revision: String,
     pub mode: Mode,
@@ -112,7 +134,11 @@ impl Control {
                 && self.revision == revision(&self.policy)?
                 && self.acks.len() < SLOTS
                 && self.acks.iter().all(|ack| ack.events.len() <= EVENTS)
-                && self.lease.deadline_ms.saturating_sub(self.time_ms)
+                && self.issued_elapsed_ms <= elapsed_ms()
+                && self
+                    .lease
+                    .deadline_ms
+                    .saturating_sub(self.issued_elapsed_ms)
                     <= u64::from(self.policy.max_lease_minutes) * 60_000
                 && (self.healthy || self.lease.deadline_ms == 0)
                 && (self.lease.deadline_ms == 0
@@ -148,7 +174,7 @@ pub struct Counts {
 pub struct Report {
     pub identity: Identity,
     pub sequence: u64,
-    pub time_ms: u64,
+    pub heartbeat_ms: u64,
     pub mode: Mode,
     pub status: Status,
     pub revision: String,
@@ -271,7 +297,7 @@ impl Owner {
         getrandom::fill(&mut seed[..])?;
         let signer = SigningKey::from_bytes(&seed);
         let mut descriptor = Descriptor {
-            version: 1,
+            version: CHANNEL_VERSION,
             public: signer.verifying_key().to_bytes(),
             token: [0; 32],
             report: [0; 32],
@@ -299,7 +325,8 @@ impl Owner {
             .sequence
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!(INVALID))?;
-        value.time_ms = now();
+        value.issued_elapsed_ms = elapsed_ms();
+        value.heartbeat_ms = awake_ms();
         value.validate(value.mode)?;
         let data = storage::encoded(&value)?;
         let signature = self.signer.sign(&data).to_bytes();
@@ -363,7 +390,10 @@ impl Client {
                 .map_err(|_| anyhow::anyhow!("SECURITY_CHANNEL_DESCRIPTOR"))?,
         );
         let descriptor: Descriptor = decode(&bytes)?;
-        ensure!(descriptor.version == 1, "SECURITY_CHANNEL_DESCRIPTOR");
+        ensure!(
+            descriptor.version == CHANNEL_VERSION,
+            "SECURITY_CHANNEL_DESCRIPTOR"
+        );
         let verifier = VerifyingKey::from_bytes(&descriptor.public)
             .map_err(|_| anyhow::anyhow!("SECURITY_CHANNEL_DESCRIPTOR"))?;
         ensure!(!verifier.is_weak(), "SECURITY_CHANNEL_DESCRIPTOR");
@@ -388,7 +418,7 @@ impl Client {
                     identity,
                     mode,
                     sequence: 1,
-                    time_ms: now(),
+                    heartbeat_ms: awake_ms(),
                     status: Status::Attaching,
                     revision: control.revision.clone(),
                     generation: control.lease.generation,
@@ -419,7 +449,7 @@ impl Client {
             .map_err(|_| anyhow::anyhow!("SECURITY_CHANNEL_SIGNATURE"))?;
         let control: Control = decode(data)?;
         ensure!(
-            fresh(control.time_ms, FRESH_MS) && control.sequence >= self.control_sequence,
+            fresh(control.heartbeat_ms, FRESH_MS) && control.sequence >= self.control_sequence,
             "{STALE}"
         );
         control.validate(self.mode)?;
@@ -440,7 +470,7 @@ impl Client {
             .sequence
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!(INVALID))?;
-        report.time_ms = now();
+        report.heartbeat_ms = awake_ms();
         self.channel.write_report(&lock, self.slot, report)?;
         self.sequence = report.sequence;
         Ok(())
@@ -457,7 +487,8 @@ mod tests {
         let policy = Policy::default();
         let mut control = Control {
             sequence: 0,
-            time_ms: 0,
+            issued_elapsed_ms: 0,
+            heartbeat_ms: 0,
             revision: revision(&policy).unwrap(),
             policy,
             mode: Mode::ReadOnly,
@@ -485,10 +516,10 @@ mod tests {
         replace(&first, false);
         assert!(client.read().unwrap_err().to_string().contains("STALE"));
         control.sequence = first.sequence + 2;
-        control.time_ms = now().saturating_sub(FRESH_MS + 1);
+        control.heartbeat_ms = awake_ms().saturating_sub(FRESH_MS + 1);
         replace(&control, false);
         assert!(client.read().unwrap_err().to_string().contains("STALE"));
-        control.time_ms = now();
+        control.heartbeat_ms = awake_ms();
         replace(&control, true);
         assert!(client.read().unwrap_err().to_string().contains("SIGNATURE"));
 
