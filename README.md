@@ -59,6 +59,8 @@ AVIF 支援有界單張解碼，包括直接由 AV1 圖塊組成的格狀影像�
 
 主機命令與 stdin 在實際使用前複核授權，檔案變更在提交前複核同一份授權快照。到期依既有政策終止或允許既有命令完成，新的命令及 stdin 仍須有效授權；失去安全通訊或關閉連線時終止工作階段。回傳防護先檢查完整輸出，再依 Unicode 字元分頁，送出前再次核對政策版本。終止與關閉工具不要求仍有效的命令 lease，但安全連線必須可確認。
 
+共享記憶體暫時忙碌時，未能驗證的請求會收到 `SECURITY_CHANNEL_UNCONFIRMED`。心跳仍有效時，下一次驗證可繼續使用同一條連線。桌面只回收已關閉或已確認結束的執行層回報槽。持續的通訊異常會停止安全操作，並在安全事件中記錄原因。敏感內容阻擋使用 `SECURITY_RESPONSE_BLOCKED`，無法完整掃描使用 `SECURITY_RESPONSE_SCAN_FAILED`。
+
 三種模式均提供桌面、CLI 與通道入口。主機控制仍必須接入簽署的本機安全通道；啟用主機授權政策時，命令及檔案變更另須有效的限時授權。桌面從其他模式切換為主機控制會要求本機確認。`mode_ready` 反映本機後端前置檢查；它不代表正式遠端或完整實機驗收已通過。開發模式診斷會檢查 Windows Sandbox CLI 的可信安裝位置，後端缺失時回報不可用，沒有主機 fallback。
 
 Windows 工作排程器另有離線測試 `startup::tests::task_scheduler_validates_xml_without_registering_a_task`，只以 `TASK_VALIDATE_ONLY` 驗證 XML 與 Windows 正規化後的所有權比對，並確認隨機測試名稱前後均不存在，不建立或刪除工作。測試需在一般 Windows 使用者環境執行；VM 守護程序的合成測試還要求測試程序不在禁止 breakaway 的外層 Job 中。測試資料目錄須在專案外，且不可位於 `.codex` 等既有路徑封鎖範圍。

@@ -9,11 +9,11 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncBufReadExt, BufReader, duplex, split};
 
 use super::{
-    GuardedTransport, Output, Runtime,
+    BlockReason, GuardedTransport, Output, Runtime,
     audit::{Audit, Event, Kind},
     authority::{Authority, Effective},
     channel::Mode,
-    guard::{BLOCK_TEXT, Guard, Review},
+    guard::{Guard, Review, SCAN_FAILED_TEXT},
     policy::{Policy, Risk, Rule, RuleKind, Store, Strategy},
     storage,
 };
@@ -45,7 +45,7 @@ fn staged_session_output_is_refused_after_the_signed_policy_changes() {
             runtime.protect_response(Some(&staged.revision), || panic!(
                 "stale page must not be serialized"
             )),
-            Output::Block
+            Output::Blocked(BlockReason::UnconfirmedChannel)
         ));
         let current = runtime.session_output("Bearer synthetic_token_123456", false);
         assert_eq!(current.status, Some("withheld_until_complete"));
@@ -97,12 +97,12 @@ fn managed_policy_confirmations_events_and_local_host_lease_are_bound_to_one_con
     assert!(authority.grant(1, stale_confirm).is_err());
     assert!(matches!(
         runtime.protect(|| Ok(json!({"x":"Bearer synthetic_token_secret123"}))),
-        Output::Block
+        Output::Blocked(BlockReason::SensitiveContent)
     ));
     authority.close();
     assert!(matches!(
         runtime.protect(|| Ok(json!("ordinary"))),
-        Output::Block
+        Output::Blocked(BlockReason::UnconfirmedChannel)
     ));
 }
 
@@ -136,7 +136,7 @@ fn lost_events_require_recovery_and_recovery_rejects_external_policy_downgrade()
     );
     assert!(matches!(
         runtime.protect(|| Ok(json!("ordinary"))),
-        Output::Block
+        Output::Blocked(BlockReason::UnconfirmedChannel)
     ));
     let changed = Store(directory.clone())
         .save(Policy::default(), &saved.revision)
@@ -415,7 +415,7 @@ fn policy_conflicts_and_invalid_or_missing_files_fail_closed() {
     fs::remove_file(&path).unwrap();
     assert!(matches!(
         runtime.protect(|| Ok(json!({"text":"safe"}))),
-        Output::Block
+        Output::Blocked(BlockReason::UnconfirmedChannel)
     ));
     assert!(Runtime::open(directory).is_err());
 }
@@ -554,7 +554,7 @@ fn pending_policy_commit_never_downgrades_a_running_guard_after_audit_failure() 
     );
     assert!(matches!(
         runtime.protect(|| Ok(json!("Bearer synthetic_token_123456"))),
-        Output::Block
+        Output::Blocked(BlockReason::UnconfirmedChannel)
     ));
     assert!(Runtime::open(temp.path().to_owned()).is_err());
 }
@@ -628,7 +628,7 @@ async fn sdk_writer_protects_errors_notifications_and_tool_payloads_without_chan
             assert_eq!(actual["method"], value["method"]);
         }
         if value.get("result").is_some() {
-            assert_eq!(actual["result"]["content"][0]["text"], BLOCK_TEXT);
+            assert_eq!(actual["result"]["content"][0]["text"], SCAN_FAILED_TEXT);
         }
     }
     let audit = fs::read_to_string(temp.path().join("security-audit.jsonl")).unwrap();

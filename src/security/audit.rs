@@ -36,6 +36,47 @@ pub enum Kind {
     EventsLost,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FaultCause {
+    HeartbeatExpired,
+    ChannelBusy,
+    ChannelAbandoned,
+    ChannelUnavailable,
+    InvalidFrame,
+    ReplayedFrame,
+    ReportReplaced,
+    PolicyChanged,
+    PolicyUnavailable,
+    AuditUnavailable,
+    RuntimeFault,
+    Unclassified,
+}
+
+impl FaultCause {
+    pub fn from_error(error: &anyhow::Error) -> Self {
+        let message = error.to_string();
+        match message.split('：').next().unwrap_or_default() {
+            "SECURITY_CHANNEL_STALE" => Self::HeartbeatExpired,
+            "SECURITY_CHANNEL_BUSY" => Self::ChannelBusy,
+            "SECURITY_CHANNEL_ABANDONED" => Self::ChannelAbandoned,
+            "SECURITY_CHANNEL_UNCONFIRMED" => Self::ChannelUnavailable,
+            "SECURITY_CHANNEL_FRAME"
+            | "SECURITY_CHANNEL_SIGNATURE"
+            | "SECURITY_REPORT_SIGNATURE" => Self::InvalidFrame,
+            "SECURITY_CHANNEL_REPLAY" | "SECURITY_REPORT_REPLAY" => Self::ReplayedFrame,
+            "SECURITY_CHANNEL_REPLACED" | "SECURITY_REPORT_REPLACED" => Self::ReportReplaced,
+            "SECURITY_EXTERNAL_CHANGE" => Self::PolicyChanged,
+            "SECURITY_RUNTIME_FAULT"
+            | "SECURITY_AUTHORITY_UNHEALTHY"
+            | "SECURITY_RECOVERY_REQUIRED" => Self::RuntimeFault,
+            code if code.starts_with("SECURITY_POLICY_") => Self::PolicyUnavailable,
+            code if code.starts_with("SECURITY_AUDIT_") => Self::AuditUnavailable,
+            _ => Self::Unclassified,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Event {
@@ -46,6 +87,8 @@ pub struct Event {
     pub count: u32,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     prior_head: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub cause: Option<FaultCause>,
 }
 
 impl Event {
@@ -60,7 +103,14 @@ impl Event {
             risk,
             count,
             prior_head: None,
+            cause: None,
         })
+    }
+
+    pub fn channel_failed(cause: FaultCause) -> Result<Self> {
+        let mut event = Self::new(Kind::ChannelFailed, Risk::High, 1)?;
+        event.cause = Some(cause);
+        Ok(event)
     }
 
     fn valid(&self) -> bool {
@@ -68,6 +118,7 @@ impl Event {
             && self.time.len() <= 40
             && DateTime::parse_from_rfc3339(&self.time).is_ok()
             && (1..=1_000_000).contains(&self.count)
+            && (self.cause.is_none() || self.kind == Kind::ChannelFailed)
             && self
                 .prior_head
                 .as_ref()

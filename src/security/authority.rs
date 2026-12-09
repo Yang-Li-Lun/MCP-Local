@@ -8,10 +8,10 @@ use anyhow::{Result, ensure};
 use zeroize::Zeroizing;
 
 use super::{
-    audit::{Audit, Event, Kind},
+    audit::{Audit, Event, FaultCause, Kind},
     channel::{
-        Ack, Control, FRESH_MS, Identity, Lease, Mode, Owner, Report, Status, awake_ms, elapsed_ms,
-        fresh, revision,
+        Ack, Busy, Control, FRESH_MS, Identity, Lease, Mode, Owner, Report, Status, awake_ms,
+        elapsed_ms, fresh, revision,
     },
     guard::Guard,
     policy::{Policy, Risk, Snapshot, Store},
@@ -145,8 +145,10 @@ impl Authority {
         let Some(active) = &mut self.active else {
             return;
         };
-        if active.update(&self.store, &self.audit).is_err() {
-            active.trip(&self.audit);
+        if let Err(error) = active.update(&self.store, &self.audit)
+            && !(error.is::<Busy>() && active.owner.heartbeat_is_fresh())
+        {
+            active.trip(&self.audit, FaultCause::from_error(&error));
         }
     }
 
@@ -192,14 +194,14 @@ impl Authority {
         // Withdraw permission before touching disk, including when a later write fails.
         active.control.healthy = false;
         active.control.lease.revoke()?;
-        if active.publish().is_err() {
-            active.trip(&self.audit);
-            anyhow::bail!("{UNCONFIRMED}");
+        if let Err(error) = active.publish() {
+            active.trip(&self.audit, FaultCause::from_error(&error));
+            return Err(error.context(UNCONFIRMED));
         }
         let saved = match self.store.save(policy, expected) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                active.trip(&self.audit);
+                active.trip(&self.audit, FaultCause::from_error(&error));
                 return Err(error);
             }
         };
@@ -272,9 +274,9 @@ impl Authority {
         active.control.lease.deadline_ms = elapsed_ms()
             .checked_add(u64::from(minutes) * 60_000)
             .ok_or_else(|| anyhow::anyhow!(UNCONFIRMED))?;
-        if active.publish().is_err() {
-            active.trip(&self.audit);
-            anyhow::bail!("{UNCONFIRMED}");
+        if let Err(error) = active.publish() {
+            active.trip(&self.audit, FaultCause::from_error(&error));
+            return Err(error.context(UNCONFIRMED));
         }
         Ok(())
     }
@@ -282,7 +284,7 @@ impl Authority {
     pub fn revoke(&mut self) -> Result<()> {
         if let Some(active) = &mut self.active {
             if let Err(error) = active.revoke(&self.audit, Kind::AuthorizationRevoked) {
-                active.trip(&self.audit);
+                active.trip(&self.audit, FaultCause::from_error(&error));
                 return Err(error);
             }
         }
@@ -492,14 +494,14 @@ impl Active {
         Ok(())
     }
 
-    fn trip(&mut self, audit: &Audit) {
+    fn trip(&mut self, audit: &Audit, cause: FaultCause) {
         let was_healthy = self.control.healthy;
         self.control.healthy = false;
         if self.control.lease.deadline_ms != 0 {
             let _ = self.control.lease.revoke();
         }
         let _ = self.publish();
-        if was_healthy && let Ok(event) = Event::new(Kind::ChannelFailed, Risk::High, 1) {
+        if was_healthy && let Ok(event) = Event::channel_failed(cause) {
             let _ = audit.append(event);
         }
     }
@@ -565,7 +567,7 @@ mod tests {
                 assert!(runtime.prepare_host_action().is_err());
                 assert!(!matches!(
                     runtime.protect(|| Ok(serde_json::json!({"ok": true}))),
-                    super::super::Output::Block
+                    super::super::Output::Blocked(_)
                 ));
                 let events = authority.audit.load().unwrap();
                 assert_eq!(

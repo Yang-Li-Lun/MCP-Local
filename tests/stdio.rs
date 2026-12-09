@@ -250,15 +250,26 @@ fn standalone_policy_guards_real_stdio_and_latches_policy_loss() {
     assert!(!response.to_string().contains("synthetic_fixture_token"));
     let binary = peer.call("read_binary", json!({"path":"bytes.dat"}));
     assert_eq!(binary["isError"], true);
-    assert!(binary.to_string().contains("SECURITY_RESPONSE_BLOCKED"));
+    assert!(binary.to_string().contains("SECURITY_RESPONSE_SCAN_FAILED"));
+    let mut blocking = enabled.clone();
+    blocking["strategy"] = "block".into();
+    fs::write(&policy, serde_json::to_vec(&blocking).unwrap()).unwrap();
+    let sensitive = peer.call("read_file", json!({"path":"credential.txt"}));
+    assert_eq!(sensitive["isError"], true);
+    assert!(sensitive.to_string().contains("SECURITY_RESPONSE_BLOCKED"));
     fs::remove_file(&policy).unwrap();
     let blocked = peer.call("workspace_info", json!({}));
     assert_eq!(blocked["isError"], true);
-    assert!(blocked.to_string().contains("SECURITY_RESPONSE_BLOCKED"));
+    assert!(blocked.to_string().contains("SECURITY_CHANNEL_UNCONFIRMED"));
     fs::write(&policy, serde_json::to_vec(&enabled).unwrap()).unwrap();
     assert_eq!(peer.call("workspace_info", json!({}))["isError"], true);
     let audit = fs::read_to_string(state.join("security-audit.jsonl")).unwrap();
-    for kind in ["response_masked", "response_blocked", "channel_failed"] {
+    for kind in [
+        "response_masked",
+        "response_blocked",
+        "scan_failed",
+        "channel_failed",
+    ] {
         assert!(audit.contains(kind));
     }
     assert!(!audit.contains("credential.txt"));

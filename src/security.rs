@@ -20,8 +20,8 @@ use anyhow::{Result, ensure};
 use serde_json::Value;
 
 use self::{
-    audit::{Audit, Event, Kind},
-    channel::{Client, Control, Counts, EVENTS, Mode, Report, Status},
+    audit::{Audit, Event, FaultCause, Kind},
+    channel::{Busy, Client, Control, Counts, EVENTS, FRESH_MS, Mode, Report, Status, fresh},
     guard::{Finding, Guard, Review},
     policy::{Risk, Snapshot, Store},
 };
@@ -63,7 +63,24 @@ struct Managed {
 pub enum Output {
     Unchanged,
     Payload(Value),
-    Block,
+    Blocked(BlockReason),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockReason {
+    SensitiveContent,
+    IncompleteScan,
+    UnconfirmedChannel,
+}
+
+impl BlockReason {
+    pub fn message(self) -> &'static str {
+        match self {
+            Self::SensitiveContent => guard::BLOCK_TEXT,
+            Self::IncompleteScan => guard::SCAN_FAILED_TEXT,
+            Self::UnconfirmedChannel => channel::UNAVAILABLE,
+        }
+    }
 }
 
 impl Runtime {
@@ -151,9 +168,11 @@ impl Runtime {
     }
 
     pub fn session_output(&mut self, output: &str, completed: bool) -> SessionOutput {
-        use guard::BLOCK_TEXT;
         let (mut text, mut status) = if !self.refresh_for_output() {
-            (Some(BLOCK_TEXT.to_owned()), Some("blocked_unconfirmed"))
+            (
+                Some(channel::UNAVAILABLE.to_owned()),
+                Some("blocked_unconfirmed"),
+            )
         } else if self.guard.is_none() {
             (None, None)
         } else if completed {
@@ -165,18 +184,19 @@ impl Runtime {
                         .is_some_and(|managed| std::mem::take(&mut managed.masked_latest));
                     (output, if masked { "masked" } else { "passed" })
                 }
-                _ => (BLOCK_TEXT.into(), "blocked"),
+                Output::Blocked(reason) => (reason.message().into(), "blocked"),
+                _ => (guard::SCAN_FAILED_TEXT.into(), "blocked"),
             };
             (Some(output), Some(status))
         } else {
             (Some(String::new()), Some("withheld_until_complete"))
         };
         let revision = self.snapshot.revision.clone();
-        if self.report().is_err() {
-            self.fail();
-        }
-        if !self.refresh_for_output() || self.snapshot.revision != revision {
-            text = Some(BLOCK_TEXT.into());
+        if !self.report_for_output()
+            || !self.refresh_for_output()
+            || self.snapshot.revision != revision
+        {
+            text = Some(channel::UNAVAILABLE.into());
             status = Some("blocked_unconfirmed");
         }
         SessionOutput {
@@ -247,6 +267,10 @@ impl Runtime {
             .max()
             .unwrap_or(Risk::High);
         let event = Event::new(kind, risk, 1)?;
+        self.record_event(event)
+    }
+
+    fn record_event(&mut self, event: Event) -> Result<()> {
         if let Some(managed) = &mut self.managed {
             if managed.pending.len() >= EVENTS {
                 managed.lost = managed.lost.saturating_add(1).min(u32::MAX as u64);
@@ -271,7 +295,7 @@ impl Runtime {
         let output = if self.response_authorized(session_revision) {
             self.inspect(payload)
         } else {
-            Output::Block
+            Output::Blocked(BlockReason::UnconfirmedChannel)
         };
         // Resolve the policy again before release. A save or revocation during a
         // long inspection cannot release a response inspected under an old revision.
@@ -279,21 +303,20 @@ impl Runtime {
         if self.managed.is_some() {
             let before = self.snapshot.revision.clone();
             if !self.response_authorized(session_revision) || self.snapshot.revision != before {
-                output = Output::Block;
+                output = Output::Blocked(BlockReason::UnconfirmedChannel);
             }
             if let Some(managed) = &mut self.managed {
                 let counter = match &output {
                     Output::Unchanged => &mut managed.counts.disabled,
                     Output::Payload(_) if managed.masked_latest => &mut managed.counts.masked,
                     Output::Payload(_) => &mut managed.counts.passed,
-                    Output::Block => &mut managed.counts.blocked,
+                    Output::Blocked(_) => &mut managed.counts.blocked,
                 };
                 *counter = counter.saturating_add(1);
                 managed.masked_latest = false;
             }
-            if self.report().is_err() {
-                self.fail();
-                output = Output::Block;
+            if !self.report_for_output() {
+                output = Output::Blocked(BlockReason::UnconfirmedChannel);
             }
         }
         output
@@ -318,8 +341,13 @@ impl Runtime {
             match self.refresh() {
                 Ok(()) => !self.fault,
                 Err(error) => {
-                    if !error.is::<policy::PendingSave>() {
-                        self.fail();
+                    let transient_busy = error.is::<Busy>()
+                        && self
+                            .managed
+                            .as_ref()
+                            .is_some_and(|managed| fresh(managed.control.heartbeat_ms, FRESH_MS));
+                    if !transient_busy && !error.is::<policy::PendingSave>() {
+                        self.fail_with(FaultCause::from_error(&error));
                     }
                     false
                 }
@@ -350,21 +378,30 @@ impl Runtime {
                     }
                     Output::Payload(payload)
                 } else {
-                    self.fail();
-                    Output::Block
+                    self.fail_with(FaultCause::AuditUnavailable);
+                    Output::Blocked(BlockReason::UnconfirmedChannel)
                 }
             }
             Review::Blocked { findings, checked } => {
-                let findings = if checked { findings.as_slice() } else { &[] };
-                if self.record(Kind::ResponseBlocked, findings).is_err() {
-                    self.fail();
+                let (kind, reason) = if checked {
+                    (Kind::ResponseBlocked, BlockReason::SensitiveContent)
+                } else {
+                    (Kind::ScanFailed, BlockReason::IncompleteScan)
+                };
+                if self.record(kind, &findings).is_err() {
+                    self.fail_with(FaultCause::AuditUnavailable);
+                    return Output::Blocked(BlockReason::UnconfirmedChannel);
                 }
-                Output::Block
+                Output::Blocked(reason)
             }
         }
     }
 
     pub(crate) fn fail(&mut self) {
+        self.fail_with(FaultCause::Unclassified);
+    }
+
+    fn fail_with(&mut self, cause: FaultCause) {
         let was_fault = self.fault;
         self.fault = true;
         self.cancel_control_sessions();
@@ -376,8 +413,8 @@ impl Runtime {
                     .map_or(recovery, |fault| fault.max(recovery)),
             );
         }
-        if !was_fault {
-            let _ = self.record(Kind::ChannelFailed, &[]);
+        if !was_fault && let Ok(event) = Event::channel_failed(cause) {
+            let _ = self.record_event(event);
         }
     }
 
@@ -408,9 +445,25 @@ impl Runtime {
     }
 
     pub fn heartbeat(&mut self) {
-        self.refresh_for_output();
-        if self.report().is_err() {
-            self.fail();
+        if self.refresh_for_output() || self.fault {
+            self.report_for_output();
+        }
+    }
+
+    fn report_for_output(&mut self) -> bool {
+        match self.report() {
+            Ok(()) => true,
+            Err(error) => {
+                let transient_busy = error.is::<Busy>()
+                    && self
+                        .managed
+                        .as_ref()
+                        .is_some_and(|managed| managed.client.report_is_fresh());
+                if !transient_busy {
+                    self.fail_with(FaultCause::from_error(&error));
+                }
+                false
+            }
         }
     }
 }
@@ -429,6 +482,7 @@ impl Managed {
         let host_authorized = status == Status::Ready && self.control.host_authorized();
         self.client.report(&mut Report {
             identity: self.client.identity,
+            process: self.client.process,
             sequence: 0,
             heartbeat_ms: 0,
             mode: self.control.mode,

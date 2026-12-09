@@ -242,7 +242,7 @@ impl Sessions {
             Some("HOST_OUTPUT_LIMIT" | "HOST_OUTPUT_FAILED" | "HOST_STOP_UNCONFIRMED")
         );
         let text = if blocked {
-            crate::security::guard::BLOCK_TEXT
+            crate::security::guard::SCAN_FAILED_TEXT
         } else {
             decision
                 .as_ref()

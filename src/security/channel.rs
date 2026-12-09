@@ -6,30 +6,46 @@ use ed25519_dalek::{Signer, SigningKey};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
-use windows_sys::Win32::System::{
-    SystemInformation::GetTickCount64, WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
+use windows_sys::Win32::System::SystemInformation::GetTickCount64;
+use windows_sys::Win32::{
+    Foundation::{FILETIME, HANDLE},
+    System::{
+        Threading::{GetCurrentProcess, GetProcessTimes},
+        WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
+    },
 };
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     listing::hex,
-    local_mapping::{Locked, Mapping},
+    local_mapping::{LockError, Locked, Mapping},
 };
 
 use super::{audit::Event, policy::Policy, storage};
 
 pub const ENV_NAME: &str = "MCP_LOCAL_RUST_SECURITY_CHANNEL";
 pub const FRESH_MS: u64 = 3000;
-const CHANNEL_VERSION: u8 = 2;
+const CHANNEL_VERSION: u8 = 4;
 pub const EVENTS: usize = 128;
 const SLOTS: usize = 9;
 const SLOT_BYTES: usize = 64 * 1024;
 const SIZE: usize = SLOTS * SLOT_BYTES;
 const PREFIX: &str = r"Local\MCP-Local-Rust.Security.";
 const INVALID: &str = "SECURITY_CHANNEL_FRAME：本機通訊資料無法驗證。";
-const UNAVAILABLE: &str = "SECURITY_CHANNEL_UNCONFIRMED：本機通訊無法確認。";
-const STALE: &str = "SECURITY_CHANNEL_STALE：本機通訊逾時或序號倒退。";
+pub const UNAVAILABLE: &str =
+    "SECURITY_CHANNEL_UNCONFIRMED：本機安全通訊無法確認，請在安全中心檢查連線。";
 pub(super) type Identity = [u8; 16];
+
+#[derive(Debug)]
+pub(super) struct Busy;
+
+impl std::fmt::Display for Busy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SECURITY_CHANNEL_BUSY")
+    }
+}
+
+impl std::error::Error for Busy {}
 
 pub(super) fn elapsed_ms() -> u64 {
     let elapsed = unsafe { GetTickCount64() };
@@ -173,6 +189,7 @@ pub struct Counts {
 #[serde(deny_unknown_fields)]
 pub struct Report {
     pub identity: Identity,
+    pub(super) process: ProcessIdentity,
     pub sequence: u64,
     pub heartbeat_ms: u64,
     pub mode: Mode,
@@ -184,6 +201,55 @@ pub struct Report {
     pub host_authorized: bool,
     pub events: Vec<Event>,
     pub lost_events: u64,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct ProcessIdentity {
+    pid: u32,
+    created: u64,
+}
+
+impl ProcessIdentity {
+    fn creation_time(process: HANDLE) -> Result<u64> {
+        let mut created = FILETIME::default();
+        let mut exit = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        ensure!(
+            unsafe { GetProcessTimes(process, &mut created, &mut exit, &mut kernel, &mut user) }
+                != 0,
+            "SECURITY_REPORT_PROCESS"
+        );
+        Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
+    }
+
+    #[cfg(any(feature = "desktop", test))]
+    fn exited(self) -> bool {
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+        use windows_sys::Win32::{
+            Foundation::{ERROR_INVALID_PARAMETER, GetLastError, WAIT_OBJECT_0},
+            System::Threading::{
+                OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+                WaitForSingleObject,
+            },
+        };
+
+        let process = unsafe {
+            OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
+                0,
+                self.pid,
+            )
+        };
+        if process.is_null() {
+            return unsafe { GetLastError() } == ERROR_INVALID_PARAMETER;
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        let handle = process.as_raw_handle();
+        (unsafe { WaitForSingleObject(handle, 0) } == WAIT_OBJECT_0)
+            || Self::creation_time(handle).is_ok_and(|created| created != self.created)
+    }
 }
 
 #[derive(Deserialize, Serialize)]
@@ -217,8 +283,12 @@ impl Channel {
 
     fn lock(&self) -> Result<Locked<'_>> {
         self.memory
-            .lock(200, false)
-            .ok_or_else(|| anyhow::anyhow!(UNAVAILABLE))
+            .lock_result(200, false)
+            .map_err(|error| match error {
+                LockError::Timeout => Busy.into(),
+                LockError::Abandoned => anyhow::anyhow!("SECURITY_CHANNEL_ABANDONED"),
+                LockError::Failed => anyhow::anyhow!(UNAVAILABLE),
+            })
     }
 
     fn mac(&self, slot: usize, data: &[u8]) -> Hmac<Sha256> {
@@ -239,6 +309,8 @@ impl Channel {
         let report: Report = decode(data)?;
         ensure!(
             report.sequence != 0
+                && report.process.pid != 0
+                && report.process.created != 0
                 && report.events.len() <= EVENTS
                 && report.lost_events <= u32::MAX as u64,
             "{INVALID}"
@@ -288,6 +360,7 @@ pub struct Owner {
     signer: SigningKey,
     channel: Channel,
     sequence: u64,
+    published_ms: u64,
 }
 
 #[cfg(any(feature = "desktop", test))]
@@ -310,6 +383,7 @@ impl Owner {
             signer,
             channel,
             sequence: 0,
+            published_ms: 0,
         })
     }
 
@@ -320,7 +394,6 @@ impl Owner {
 
     pub fn publish(&mut self, value: &Control) -> Result<()> {
         let mut value = value.clone();
-        let lock = self.channel.lock()?;
         value.sequence = self
             .sequence
             .checked_add(1)
@@ -330,9 +403,15 @@ impl Owner {
         value.validate(value.mode)?;
         let data = storage::encoded(&value)?;
         let signature = self.signer.sign(&data).to_bytes();
+        let lock = self.channel.lock()?;
         write_frame(&lock, 0, &signature, &data)?;
         self.sequence = value.sequence;
+        self.published_ms = value.heartbeat_ms;
         Ok(())
+    }
+
+    pub fn heartbeat_is_fresh(&self) -> bool {
+        self.sequence != 0 && fresh(self.published_ms, FRESH_MS)
     }
 
     pub fn reports(&self) -> Result<Vec<(usize, Report)>> {
@@ -347,6 +426,10 @@ impl Owner {
     }
 
     pub fn retire(&self, slot: usize, report: &Report) -> Result<bool> {
+        // A slow live worker still owns its slot and must be able to return.
+        if report.status != Status::Closed && !report.process.exited() {
+            return Ok(false);
+        }
         let lock = self.channel.lock()?;
         if let Some(current) = self.channel.report_at(&lock, slot)?
             && current.identity == report.identity
@@ -376,6 +459,8 @@ pub struct Client {
     control_sequence: u64,
     channel: Channel,
     verifier: VerifyingKey,
+    pub(super) process: ProcessIdentity,
+    reported_ms: u64,
 }
 
 impl Client {
@@ -408,6 +493,11 @@ impl Client {
             control_sequence: 0,
             channel,
             verifier,
+            process: ProcessIdentity {
+                pid: std::process::id(),
+                created: ProcessIdentity::creation_time(unsafe { GetCurrentProcess() })?,
+            },
+            reported_ms: 0,
         };
         let control = client.read()?;
         ensure!(control.healthy, "{UNAVAILABLE}");
@@ -416,6 +506,7 @@ impl Client {
             if client.channel.report_at(&lock, slot)?.is_none() {
                 let report = Report {
                     identity,
+                    process: client.process,
                     mode,
                     sequence: 1,
                     heartbeat_ms: awake_ms(),
@@ -430,6 +521,7 @@ impl Client {
                 };
                 client.channel.write_report(&lock, slot, &report)?;
                 client.slot = slot;
+                client.reported_ms = report.heartbeat_ms;
                 break;
             }
         }
@@ -449,8 +541,12 @@ impl Client {
             .map_err(|_| anyhow::anyhow!("SECURITY_CHANNEL_SIGNATURE"))?;
         let control: Control = decode(data)?;
         ensure!(
-            fresh(control.heartbeat_ms, FRESH_MS) && control.sequence >= self.control_sequence,
-            "{STALE}"
+            control.sequence >= self.control_sequence,
+            "SECURITY_CHANNEL_REPLAY"
+        );
+        ensure!(
+            fresh(control.heartbeat_ms, FRESH_MS),
+            "SECURITY_CHANNEL_STALE"
         );
         control.validate(self.mode)?;
         self.control_sequence = control.sequence;
@@ -465,6 +561,7 @@ impl Client {
             .is_none_or(|old| old.identity != self.identity || old.sequence != self.sequence);
         ensure!(!replaced, "SECURITY_CHANNEL_REPLACED");
         report.identity = self.identity;
+        report.process = self.process;
         report.mode = self.mode;
         report.sequence = self
             .sequence
@@ -473,7 +570,12 @@ impl Client {
         report.heartbeat_ms = awake_ms();
         self.channel.write_report(&lock, self.slot, report)?;
         self.sequence = report.sequence;
+        self.reported_ms = report.heartbeat_ms;
         Ok(())
+    }
+
+    pub(super) fn report_is_fresh(&self) -> bool {
+        fresh(self.reported_ms, FRESH_MS)
     }
 }
 
@@ -481,11 +583,10 @@ impl Client {
 mod tests {
     use super::*;
 
-    #[test]
-    fn authentic_frames_expire_and_signed_replays_and_tampering_are_rejected() {
+    fn started_owner() -> (Owner, Control) {
         let mut owner = Owner::create().unwrap();
         let policy = Policy::default();
-        let mut control = Control {
+        let control = Control {
             sequence: 0,
             issued_elapsed_ms: 0,
             heartbeat_ms: 0,
@@ -498,6 +599,67 @@ mod tests {
             acks: Vec::new(),
         };
         owner.publish(&control).unwrap();
+        (owner, control)
+    }
+
+    #[test]
+    fn briefly_busy_channel_withholds_output_without_latching_a_fault() {
+        use super::super::{BlockReason, Output, Runtime};
+
+        let (mut owner, control) = started_owner();
+        let descriptor = owner.descriptor().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut runtime =
+            Runtime::attach(dir.path().to_owned(), &descriptor, Mode::ReadOnly).unwrap();
+        let (held, ready) = std::sync::mpsc::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let channel = &owner.channel;
+            scope.spawn(move || {
+                let _lock = channel.lock().unwrap();
+                held.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(2));
+            });
+            ready.recv().unwrap();
+            let output = runtime.protect(|| panic!("unconfirmed output must not be serialized"));
+            release.send(()).unwrap();
+            assert!(matches!(
+                output,
+                Output::Blocked(BlockReason::UnconfirmedChannel)
+            ));
+            assert!(!runtime.fault);
+        });
+        owner.publish(&control).unwrap();
+        assert!(matches!(
+            runtime.protect(|| Ok(serde_json::Value::Null)),
+            Output::Unchanged
+        ));
+        assert!(owner.reports().unwrap()[0].1.events.is_empty());
+    }
+
+    #[test]
+    fn delayed_live_worker_keeps_its_report_slot() {
+        let (owner, _) = started_owner();
+        let (mut client, _) = Client::attach(&owner.descriptor().unwrap(), Mode::ReadOnly).unwrap();
+        let (slot, mut delayed) = owner.reports().unwrap().pop().unwrap();
+        delayed.heartbeat_ms = awake_ms().saturating_sub(FRESH_MS * 2 + 1);
+        {
+            let lock = owner.channel.lock().unwrap();
+            owner.channel.write_report(&lock, slot, &delayed).unwrap();
+        }
+        assert!(!owner.retire(slot, &delayed).unwrap());
+        delayed.status = Status::Ready;
+        client.report(&mut delayed).unwrap();
+        assert_eq!(owner.reports().unwrap()[0].1.status, Status::Ready);
+        delayed.status = Status::Closed;
+        client.report(&mut delayed).unwrap();
+        assert!(owner.retire(slot, &delayed).unwrap());
+        assert!(owner.reports().unwrap().is_empty());
+    }
+
+    #[test]
+    fn authentic_frames_expire_and_signed_replays_and_tampering_are_rejected() {
+        let (mut owner, mut control) = started_owner();
         let descriptor = owner.descriptor().unwrap();
         assert!(Client::attach(&descriptor, Mode::HostControl).is_err());
         let (mut client, first) = Client::attach(&descriptor, Mode::ReadOnly).unwrap();
@@ -514,7 +676,10 @@ mod tests {
             write_frame(&lock, 0, &signature, &bytes).unwrap();
         };
         replace(&first, false);
-        assert!(client.read().unwrap_err().to_string().contains("STALE"));
+        assert_eq!(
+            client.read().unwrap_err().to_string(),
+            "SECURITY_CHANNEL_REPLAY"
+        );
         control.sequence = first.sequence + 2;
         control.heartbeat_ms = awake_ms().saturating_sub(FRESH_MS + 1);
         replace(&control, false);

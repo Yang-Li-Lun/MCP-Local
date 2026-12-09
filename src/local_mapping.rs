@@ -9,6 +9,7 @@ use anyhow::{Result, ensure};
 use windows_sys::Win32::{
     Foundation::{
         ERROR_ALREADY_EXISTS, GetLastError, INVALID_HANDLE_VALUE, WAIT_ABANDONED, WAIT_OBJECT_0,
+        WAIT_TIMEOUT,
     },
     System::{
         Memory::{
@@ -26,6 +27,12 @@ pub struct Mapping {
     size: usize,
     mutex: OwnedHandle,
     _mapping: OwnedHandle,
+}
+
+pub enum LockError {
+    Timeout,
+    Abandoned,
+    Failed,
 }
 
 // The view is accessed only while the calling thread owns the named mutex.
@@ -82,18 +89,29 @@ impl Mapping {
     }
 
     pub fn lock(&self, timeout_ms: u32, accept_abandoned: bool) -> Option<Locked<'_>> {
+        self.lock_result(timeout_ms, accept_abandoned).ok()
+    }
+
+    pub fn lock_result(
+        &self,
+        timeout_ms: u32,
+        accept_abandoned: bool,
+    ) -> Result<Locked<'_>, LockError> {
         let state = unsafe { WaitForSingleObject(self.mutex.as_raw_handle(), timeout_ms) };
-        if state == WAIT_OBJECT_0 || state == WAIT_ABANDONED && accept_abandoned {
-            Some(Locked {
-                mapping: self,
-                same_thread: PhantomData,
-            })
-        } else {
-            if state == WAIT_ABANDONED {
+        match state {
+            WAIT_OBJECT_0 => {}
+            WAIT_ABANDONED if accept_abandoned => {}
+            WAIT_ABANDONED => {
                 unsafe { ReleaseMutex(self.mutex.as_raw_handle()) };
+                return Err(LockError::Abandoned);
             }
-            None
+            WAIT_TIMEOUT => return Err(LockError::Timeout),
+            _ => return Err(LockError::Failed),
         }
+        Ok(Locked {
+            mapping: self,
+            same_thread: PhantomData,
+        })
     }
 }
 

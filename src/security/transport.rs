@@ -11,7 +11,7 @@ use rmcp::{
 };
 use serde_json::Value;
 
-use super::{Output, Runtime, SESSION_REVISION, SharedRuntime, guard::BLOCK_TEXT};
+use super::{Output, Runtime, SESSION_REVISION, SharedRuntime, guard::SCAN_FAILED_TEXT};
 
 pub struct GuardedTransport<T> {
     inner: T,
@@ -81,11 +81,9 @@ fn protect(item: &mut TxJsonRpcMessage<RoleServer>, runtime: &mut Runtime) -> bo
             ) {
                 Output::Unchanged => return true,
                 Output::Payload(payload) => ServerResult::CustomResult(CustomResult::new(payload)),
-                Output::Block => {
-                    ServerResult::CallToolResult(CallToolResult::error(vec![ContentBlock::text(
-                        BLOCK_TEXT,
-                    )]))
-                }
+                Output::Blocked(reason) => ServerResult::CallToolResult(CallToolResult::error(
+                    vec![ContentBlock::text(reason.message())],
+                )),
             };
         }
         JsonRpcMessage::Error(message) => {
@@ -96,9 +94,11 @@ fn protect(item: &mut TxJsonRpcMessage<RoleServer>, runtime: &mut Runtime) -> bo
                         safe.code = message.error.code;
                         safe
                     }
-                    Err(_) => ErrorData::new(message.error.code, BLOCK_TEXT, None),
+                    Err(_) => ErrorData::new(message.error.code, SCAN_FAILED_TEXT, None),
                 },
-                Output::Block => ErrorData::new(message.error.code, BLOCK_TEXT, None),
+                Output::Blocked(reason) => {
+                    ErrorData::new(message.error.code, reason.message(), None)
+                }
             };
         }
         JsonRpcMessage::Notification(message) => {
@@ -114,7 +114,7 @@ fn protect(item: &mut TxJsonRpcMessage<RoleServer>, runtime: &mut Runtime) -> bo
             });
             match output {
                 Output::Unchanged => return true,
-                Output::Block => return false,
+                Output::Blocked(_) => return false,
                 Output::Payload(params) => {
                     let Some(method) = wire
                         .as_ref()

@@ -8,7 +8,9 @@ use serde_json::{Map, Value};
 use super::policy::{Policy, Risk, RuleKind, Strategy};
 
 pub const BLOCK_TEXT: &str =
-    "SECURITY_RESPONSE_BLOCKED：回傳含敏感資訊或無法完整檢查；請在本機安全中心檢視事件。";
+    "SECURITY_RESPONSE_BLOCKED：回傳含敏感資訊，請在本機安全中心檢視事件。";
+pub const SCAN_FAILED_TEXT: &str =
+    "SECURITY_RESPONSE_SCAN_FAILED：無法完整檢查回傳內容，請在本機安全中心檢視事件。";
 const MAX_CHARS: usize = 4 * 1024 * 1024;
 const MAX_MATCHES: usize = 10000;
 const MAX_NODES: usize = 50000;
