@@ -1,13 +1,13 @@
 import { SettingsCard } from "cards.slint";
 import {
     AboutSlint, Button, CheckBox, ComboBox, LineEdit, RadioGroup,
-    ListView, Palette, ScrollView, TextEdit,
+    ListView, Palette, ScrollView, Switch, TextEdit,
 } from "std-widgets.slint";
 import { ListItem } from "std-widgets-impl.slint";
-import { RequestMonitor, RequestRow, RequestCounts, DetailPage, JsonField } from "monitor.slint";
+import { RequestMonitor, RequestRow, RequestCounts, RequestTrend, DetailPage, JsonField } from "monitor.slint";
 import { SecurityPage, SecurityState, SecurityRule } from "security.slint";
 import { WindowsContrast, SystemContrastColors } from "system-colors.slint";
-export { RequestRow, RequestCounts, DetailPage, JsonField }
+export { RequestRow, RequestCounts, RequestTrend, DetailPage, JsonField }
 export { SecurityState, SecurityRule }
 export { Palette, WindowsContrast, SystemContrastColors }
 
@@ -292,6 +292,7 @@ export component Desktop inherits Window {
     in property <string> record-health;
     in property <string> record-link: "未連線";
     in property <RequestCounts> record-counts;
+    in property <RequestTrend> record-trend;
     in property <bool> record-capture-issues;
     in property <length> record-header-limit: 128px;
     in-out property <int> record-selected <=> monitor.selected;
@@ -355,7 +356,7 @@ export component Desktop inherits Window {
         capture-key-pressed(event) => {
             root.keyboard-navigation = true;
             if event.modifiers.control && !event.modifiers.alt && event.text == "s" {
-                if root.page == 5 { if SecurityState.ready { SecurityState.save(); } }
+                if root.page == 5 { if SecurityState.ready && SecurityState.dirty && !SecurityState.needs-reload { SecurityState.save(); } }
                 else if !root.busy { root.save(); }
                 return accept;
             }
@@ -395,7 +396,7 @@ export component Desktop inherits Window {
                     app-menu := ContextMenuArea {
                         width: 46px;
                         Menu {
-                            MenuItem { title: "儲存設定  Ctrl+S"; enabled: root.page == 5 ? SecurityState.ready : !root.busy; activated => { if root.page == 5 { SecurityState.save(); } else { root.save(); } } }
+                            MenuItem { title: "儲存設定  Ctrl+S"; enabled: root.page == 5 ? SecurityState.ready && SecurityState.dirty && !SecurityState.needs-reload : !root.busy; activated => { if root.page == 5 { SecurityState.save(); } else { root.save(); } } }
                             MenuItem { title: "獨立監控視窗"; activated => { root.record-detach(); } }
                             MenuItem { title: "縮到系統匣"; enabled: root.tray-ready; activated => { root.hide-to-tray(); } }
                             MenuItem { title: "關於 MCP-Local"; activated => { root.about(); } }
@@ -448,7 +449,7 @@ export component Desktop inherits Window {
                                     border-width: root.keyboard-navigation && nav-button.has-focus ? 1px : 0px;
                                     border-color: Palette.accent-background;
                                     if !root.compact: Text {
-                                        x: 48px; width: parent.width - 56px;
+                                        x: 48px; width: parent.width - (index == 5 ? 106px : 56px);
                                         text: name; color: WindowsContrast.colors.active && root.page == index ? Palette.accent-foreground : Palette.foreground;
                                         vertical-alignment: center;
                                     }
@@ -473,6 +474,20 @@ export component Desktop inherits Window {
                                 horizontal-alignment: center;
                                 vertical-alignment: center;
                             }
+                            if index == 5 && !root.compact: Switch {
+                                x: parent.width - self.width - 8px;
+                                y: (parent.height - self.height) / 2;
+                                accessible-label: "安全防護總開關";
+                                checked <=> SecurityState.protection-enabled;
+                                enabled: SecurityState.ready && !SecurityState.needs-reload && !SecurityState.can-recover;
+                                toggled => { SecurityState.toggle-protection(self.checked); }
+                            }
+                        }
+                        if root.compact: Switch {
+                            accessible-label: "安全防護總開關";
+                            checked <=> SecurityState.protection-enabled;
+                            enabled: SecurityState.ready && !SecurityState.needs-reload && !SecurityState.can-recover;
+                            toggled => { SecurityState.toggle-protection(self.checked); }
                         }
                     }
                 }
@@ -682,6 +697,7 @@ export component Desktop inherits Window {
                             header-limit: root.record-header-limit;
                             link: root.record-link;
                             counts: root.record-counts;
+                            trend: root.record-trend;
                             capture-issues: root.record-capture-issues;
                             tool-options: root.record-tool-options;
                             monitoring: root.record-enabled;
@@ -769,6 +785,7 @@ export component MonitorWindow inherits Window {
     in property <string> record-health;
     in property <string> record-link: "未連線";
     in property <RequestCounts> record-counts;
+    in property <RequestTrend> record-trend;
     in property <bool> record-capture-issues;
     in property <length> record-header-limit: 128px;
     in-out property <int> record-selected <=> monitor.selected;
@@ -806,6 +823,7 @@ export component MonitorWindow inherits Window {
             header-limit: root.record-header-limit;
             link: root.record-link;
             counts: root.record-counts;
+            trend: root.record-trend;
             capture-issues: root.record-capture-issues;
             tool-options: root.record-tool-options;
             monitoring: root.record-enabled;

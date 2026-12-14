@@ -54,11 +54,12 @@ impl Captures {
         tool: Option<&str>,
         request: &impl serde::Serialize,
     ) {
+        let epoch = tool.and_then(|_| bus.count_request());
         if matches!(id, RequestId::String(id) if id.len() > 1024) {
             return;
         }
         let tracked = tool.and_then(|tool| {
-            let epoch = bus.epoch()?;
+            let epoch = epoch?;
             let started = Instant::now();
             let record = Record::begin(serde_json::to_value(request).ok()?, tool, self.mode)?;
             Some(Captured {
@@ -350,6 +351,7 @@ mod tests {
         );
         assert_eq!(final_row.id, opening.id);
         assert_eq!(final_row.status, Status::Success);
+        assert_eq!(bus.request_trend().unwrap().iter().map(|&(_, count)| count).sum::<u64>(), 1);
         assert_eq!(
             final_row.response.unwrap(),
             serde_json::from_str::<Value>(&wire).unwrap()

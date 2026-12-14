@@ -184,23 +184,6 @@ async fn host_mcp_wire_registers_36_and_routes_files_sessions_and_denials() {
     );
     call!(
         "start_process",
-        json!({"command":"Write-Output 'denied'"}),
-        false
-    );
-    call!(
-        "write_file",
-        json!({"path":"denied.txt","content":"denied"}),
-        false
-    );
-    assert!(!shared.join("denied.txt").exists());
-    {
-        let mut owner = authority.lock().unwrap();
-        owner.tick();
-        let target = owner.grant_target().unwrap();
-        owner.grant(1, target).unwrap();
-    }
-    call!(
-        "start_process",
         json!({"command":"ignored","timeout_ms":"0"}),
         false
     );
@@ -254,26 +237,6 @@ async fn host_mcp_wire_registers_36_and_routes_files_sessions_and_denials() {
         fs::read_to_string(shared.join("copy.txt")).unwrap(),
         "isolated fixture"
     );
-    call!("force_terminate", json!({"session_id":id}), true);
-    call!("close_session", json!({"session_id":id}), true);
-    let started = call!(
-        "start_process",
-        json!({"command":"Start-Sleep -Seconds 30","timeout_ms":0}),
-        true
-    );
-    let id = started["session_id"].as_str().unwrap();
-    authority.lock().unwrap().revoke().unwrap();
-    call!(
-        "interact_with_process",
-        json!({"session_id":id,"input":"denied"}),
-        false
-    );
-    call!(
-        "write_file",
-        json!({"path":"revoked.txt","content":"denied"}),
-        false
-    );
-    assert!(!shared.join("revoked.txt").exists());
     call!("force_terminate", json!({"session_id":id}), true);
     call!("close_session", json!({"session_id":id}), true);
     drop(tx);

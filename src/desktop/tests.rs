@@ -267,7 +267,10 @@ fn native_main_window_maximizes_and_restores() {
                             "mica-dark.png"
                         };
                         use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-                        eprintln!("Foreground at capture: {}", unsafe { GetForegroundWindow() } == hwnd);
+                        eprintln!(
+                            "Foreground at capture: {}",
+                            unsafe { GetForegroundWindow() } == hwnd
+                        );
                         if !capture_window(hwnd, name) {
                             return;
                         }
@@ -615,43 +618,80 @@ fn security_page_separates_draft_save_and_confirmed_event_clear() {
     let authority = super::security::bind(&ui, path.clone());
     ui.set_page(5);
     ui.show().unwrap();
-    save_fixture(ui.window(), "security-overview.png");
+    save_fixture(ui.window(), "security-settings.png");
     let view = ui.global::<SecurityState>();
     assert!(view.get_ready());
+    assert!(!view.get_needs_reload());
     assert!(!path.exists());
-    click(ui.window(), 158., 128.);
-    save_fixture(ui.window(), "security-settings.png");
-    view.set_enabled(true);
-    view.invoke_test_sample(0);
-    assert!(
-        view.get_preview().contains("masked"),
-        "{}",
-        view.get_feedback()
-    );
-    assert!(!view.get_preview().contains("synthetic_password"));
-    assert!(!path.join("security-policy.json").exists());
+    assert_eq!(view.get_response_mode(), 0);
+    assert!(!view.get_protection_enabled());
+    let rules = view.get_rules();
+    let count = rules.row_count();
+    view.invoke_remove_rule(0);
+    assert_eq!(rules.row_count(), count);
+    view.invoke_add_rule();
+    assert_eq!(rules.row_count(), count + 1);
+    view.invoke_remove_rule(count as i32);
+    assert_eq!(rules.row_count(), count);
+    assert!(!view.get_dirty());
     view.invoke_save();
-    assert!(
-        crate::security::policy::Store(path.clone())
-            .load()
-            .unwrap()
-            .policy
-            .enabled
-    );
+    assert!(!path.exists());
+    // The top switch applies independently, including when a rule draft is invalid.
+    click(ui.window(), 127., 90.);
+    assert!(view.get_protection_enabled());
+    view.invoke_add_rule();
+    view.set_response_mode(1);
+    view.invoke_changed();
+    assert!(view.get_dirty());
+    view.invoke_toggle_protection(false);
+    let store = crate::security::policy::Store(path.clone());
+    let off = store.load().unwrap().policy;
+    assert!(!off.enabled);
+    assert_eq!(off.rules.len(), count);
+    assert_eq!(off.strategy, crate::security::policy::Strategy::Mask);
+    view.invoke_toggle_protection(true);
+    assert_eq!(rules.row_count(), count + 1);
+    assert!(view.get_dirty());
+    view.invoke_remove_rule(count as i32);
+    view.invoke_save();
+    assert!(!view.get_dirty());
+    let policy = crate::security::policy::Store(path.clone())
+        .load()
+        .unwrap()
+        .policy;
+    assert!(policy.enabled && policy.detector_enabled && policy.response_guard);
     let mode = crate::security::channel::Mode::ReadOnly;
     let descriptor = authority.lock().unwrap().begin(mode).unwrap();
-    let peer = crate::security::Runtime::attach(path.clone(), &descriptor, mode).unwrap();
+    let mut peer = crate::security::Runtime::attach(path.clone(), &descriptor, mode).unwrap();
     authority.lock().unwrap().tick();
     super::security::reflect(&ui, &authority);
-    assert_eq!(view.get_effective(), "執行層已確認套用政策");
-    assert!(!view.get_can_grant());
+    assert_eq!(view.get_effective(), "MCP 已連線");
+    let sensitive = || Ok(json!("Bearer synthetic_test_token_123456"));
+    assert!(matches!(
+        peer.protect(sensitive),
+        crate::security::Output::Blocked(crate::security::BlockReason::SensitiveContent)
+    ));
+    click(ui.window(), 127., 90.);
+    assert!(!view.get_protection_enabled());
+    assert!(matches!(
+        peer.protect(sensitive),
+        crate::security::Output::Unchanged
+    ));
+    click(ui.window(), 127., 90.);
+    assert!(view.get_protection_enabled());
+    assert!(matches!(
+        peer.protect(sensitive),
+        crate::security::Output::Blocked(crate::security::BlockReason::SensitiveContent)
+    ));
+    authority.lock().unwrap().tick();
     drop(peer);
     authority.lock().unwrap().close();
     let audit = crate::security::audit::Audit(path);
     let snapshot = audit.export().unwrap();
-    assert_eq!(snapshot["chain"].as_array().unwrap().len(), 2);
-    click(ui.window(), 231., 128.);
-    assert!(view.get_event_status().contains("2 筆"));
+    assert_eq!(snapshot["chain"].as_array().unwrap().len(), 8);
+    view.set_event_status("".into());
+    click(ui.window(), 216., 150.);
+    assert!(view.get_event_status().contains("8 筆"));
     save_fixture(ui.window(), "security-events.png");
     view.set_clear_confirmation("清除安全事件".into());
     view.invoke_clear_events();
@@ -660,6 +700,61 @@ fn security_page_separates_draft_save_and_confirmed_event_clear() {
         snapshot["revision"]
     );
     ui.hide().unwrap();
+}
+
+#[test]
+fn security_page_loads_legacy_host_options_and_preserves_response_rules() {
+    use crate::security::policy::{Policy, Store, Strategy};
+
+    set_platform(Box::new(SoftwarePlatform)).unwrap();
+    let fixture = tempfile::Builder::new()
+        .prefix("mcp-security-legacy-")
+        .tempdir()
+        .unwrap();
+    let path = fixture.path().join("state");
+    let store = Store(path.clone());
+    let mut expected = Policy::default();
+    expected.enabled = true;
+    store.save(expected.clone(), "").unwrap();
+    let mut legacy = serde_json::to_value(&expected).unwrap();
+    legacy["host_authorization"] = json!(true);
+    legacy["max_lease_minutes"] = json!(3);
+    legacy["session_expiry"] = json!("finish");
+    let legacy = serde_json::to_vec(&legacy).unwrap();
+    let file = path.join("security-policy.json");
+    std::fs::write(&file, &legacy).unwrap();
+
+    let ui = Desktop::new().unwrap();
+    super::security::bind(&ui, path);
+    let view = ui.global::<SecurityState>();
+    assert!(view.get_protection_enabled());
+    assert_eq!(view.get_response_mode(), 0);
+    assert!(!view.get_dirty());
+    assert_eq!(std::fs::read(&file).unwrap(), legacy);
+
+    view.set_response_mode(1);
+    view.invoke_changed();
+    view.invoke_save();
+    assert!(!view.get_dirty());
+    expected.strategy = Strategy::Block;
+    assert_eq!(store.load().unwrap().policy, expected);
+    let written: serde_json::Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    assert!(written.get("host_authorization").is_none());
+    assert!(written.get("max_lease_minutes").is_none());
+    assert!(written.get("session_expiry").is_none());
+
+    let saved = store.load().unwrap();
+    store.save(Policy::default(), &saved.revision).unwrap();
+    view.set_response_mode(0);
+    view.invoke_changed();
+    view.invoke_save();
+    assert!(view.get_needs_reload() && view.get_dirty());
+    assert_eq!(view.get_response_mode(), 0);
+    view.invoke_reload();
+    assert!(!view.get_protection_enabled());
+    assert!(view.get_ready());
+    assert!(!view.get_needs_reload() && !view.get_dirty());
+    assert_eq!(view.get_response_mode(), 0);
 }
 
 #[test]
@@ -709,10 +804,10 @@ fn fluent_appearance_icon_selection_edits_the_draft() {
     ui.show().unwrap();
     save_fixture(ui.window(), "appearance-icons.png");
     assert_eq!(ui.get_icon_choice(), 0);
-    click(ui.window(), 408., 336.);
+    click(ui.window(), 436., 284.);
     assert_eq!(ui.get_icon_choice(), 1);
     assert_eq!(ui.get_applied_icon(), 0);
-    click(ui.window(), 272., 336.);
+    click(ui.window(), 316., 284.);
     assert_eq!(ui.get_icon_choice(), 0);
     key(ui.window(), Key::RightArrow);
     assert_eq!(ui.get_icon_choice(), 1);
@@ -732,11 +827,11 @@ fn fluent_permission_page_selects_a_draft_and_mode_confirmation_lists_approved_r
     ui.show().unwrap();
     save_fixture(ui.window(), "permission-mode.png");
     assert_eq!(ui.get_access_mode(), 0);
-    click(ui.window(), 272., 230.);
+    click(ui.window(), 272., 178.);
     assert_eq!(ui.get_access_mode(), 1);
-    click(ui.window(), 272., 270.);
+    click(ui.window(), 272., 218.);
     assert_eq!(ui.get_access_mode(), 2);
-    click(ui.window(), 272., 190.);
+    click(ui.window(), 272., 138.);
     assert_eq!(ui.get_access_mode(), 0);
     ui.hide().unwrap();
 
@@ -1003,7 +1098,7 @@ fn monitor_advanced_window_is_reused_and_refreshes_after_close() {
     set_platform(Box::new(SoftwarePlatform)).unwrap();
     let monitor = MonitorWindow::new().unwrap();
     let dialog = MonitorDiagnosticsWindow::new().unwrap();
-    monitor.window().set_size(LogicalSize::new(850., 580.));
+    monitor.window().set_size(LogicalSize::new(850., 680.));
     dialog.window().set_size(LogicalSize::new(610., 560.));
     monitor.set_theme(1);
     monitor.set_record_capture_issues(true);
@@ -1025,7 +1120,7 @@ fn monitor_advanced_window_is_reused_and_refreshes_after_close() {
         })
         .unwrap();
     });
-    click(monitor.window(), 775., 548.);
+    click(monitor.window(), 775., 648.);
     assert!(dialog.window().is_visible());
     assert_eq!(opens.get(), 1);
     save_fixture(dialog.window(), "monitor-diagnostics.png");
@@ -1081,15 +1176,21 @@ fn fluent_monitor_renders_and_restores_keyboard_selection() {
         failed: 2,
     });
     ui.show().unwrap();
+    save_fixture(ui.window(), "monitor-idle.png");
+    ui.set_record_trend(super::RequestTrend {
+        minutes: ModelRc::new(VecModel::from(vec![1, 0, 1, 3, 0])),
+        peak: 3,
+        total: "5".into(),
+    });
     save_fixture(ui.window(), "monitor-list.png");
     let clear_count = Rc::new(Cell::new(0));
     let cleared = clear_count.clone();
     ui.on_record_clear(move || cleared.set(cleared.get() + 1));
-    click(ui.window(), 772., 163.);
+    click(ui.window(), 772., 264.);
     save_fixture(ui.window(), "monitor-more-menu.png");
-    click(ui.window(), 700., 196.);
+    click(ui.window(), 700., 297.);
     assert_eq!(clear_count.get(), 1);
-    click(ui.window(), 100., 303.);
+    click(ui.window(), 100., 404.);
     assert!(!ui.get_record_follow());
     assert_eq!(ui.get_record_selected(), 0);
     assert!(!ui.get_record_details());
@@ -1152,7 +1253,7 @@ fn fluent_monitor_renders_and_restores_keyboard_selection() {
     assert_eq!(ui.get_record_selected(), 1);
     key(ui.window(), Key::UpArrow);
     assert_eq!(ui.get_record_selected(), 0);
-    click(ui.window(), 880., 252.);
+    click(ui.window(), 880., 353.);
     assert!(ui.get_record_details());
     click(ui.window(), 100., 161.);
     assert_eq!(ui.get_record_selected(), 1);

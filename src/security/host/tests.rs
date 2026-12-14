@@ -2,17 +2,10 @@ use std::{
     io::{Read, Write},
     os::windows::process::CommandExt,
     process::{Command, Stdio},
-    thread,
-    time::Duration,
 };
 
 use super::*;
-use crate::security::{
-    audit::Audit,
-    authority::Authority,
-    channel::{Lease, Owner, elapsed_ms, revision},
-    policy::Policy,
-};
+use crate::security::{audit::Audit, authority::Authority, policy::Policy};
 use windows_sys::Win32::System::{
     JobObjects::{
         JOB_OBJECT_LIMIT_ACTIVE_PROCESS, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
@@ -25,7 +18,7 @@ use windows_sys::Win32::System::{
 use crate::windows_job::Job;
 
 #[test]
-fn signed_host_actions_recheck_revocations_and_generation_before_dispatch() {
+fn signed_host_actions_recheck_policy_and_connection_before_dispatch() {
     let temp = tempfile::Builder::new()
         .prefix("mcp-host-auth-")
         .tempdir()
@@ -34,25 +27,17 @@ fn signed_host_actions_recheck_revocations_and_generation_before_dispatch() {
     let mut policy = Policy::default();
     policy.enabled = true;
     let mut authority = Authority::new(directory.clone());
-    authority.save(policy, "").unwrap();
+    let saved = authority.save(policy, "").unwrap();
     let descriptor = authority.begin(Mode::HostControl).unwrap();
     let mut runtime = Runtime::attach(directory.clone(), &descriptor, Mode::HostControl).unwrap();
-    let denied = runtime.prepare_host_action().err().unwrap();
-    assert!(denied.to_string().contains("HOST_AUTH_REQUIRED"));
-    authority.tick();
-    authority
-        .grant(1, authority.grant_target().unwrap())
-        .unwrap();
     let permit = runtime.prepare_host_action().unwrap();
     let started = runtime.begin_host_session(permit).unwrap();
     let pending = runtime.prepare_host_action().unwrap();
     let input = runtime.prepare_host_action().unwrap();
     let file_action = runtime.prepare_host_action().unwrap();
-    runtime.heartbeat();
-    authority.tick();
-    authority
-        .grant(1, authority.grant_target().unwrap())
-        .unwrap();
+    let mut next = saved.policy;
+    next.strategy = crate::security::policy::Strategy::Block;
+    authority.save(next, &saved.revision).unwrap();
     assert!(
         runtime
             .begin_host_session(pending)
@@ -68,17 +53,6 @@ fn signed_host_actions_recheck_revocations_and_generation_before_dispatch() {
     runtime.authorize_host_input(input, &started).unwrap();
 
     let pending = runtime.prepare_host_action().unwrap();
-    authority.revoke().unwrap();
-    runtime.heartbeat();
-    assert!(started.cancellation().is_cancelled());
-    assert!(runtime.begin_host_session(pending).is_err());
-    authority.tick();
-    authority
-        .grant(1, authority.grant_target().unwrap())
-        .unwrap();
-    let input = runtime.prepare_host_action().unwrap();
-    assert!(runtime.authorize_host_input(input, &started).is_err());
-
     authority.tick();
     let denial_count = Audit(directory)
         .load()
@@ -86,67 +60,16 @@ fn signed_host_actions_recheck_revocations_and_generation_before_dispatch() {
         .iter()
         .filter(|row| row.event.kind == Kind::CommandDenied)
         .count();
-    assert_eq!(denial_count, 6);
+    assert_eq!(denial_count, 3);
+
     authority.close();
+    runtime.heartbeat();
+    assert!(started.cancellation().is_cancelled());
+    assert!(runtime.begin_host_session(pending).is_err());
 }
 
 #[test]
-fn expiry_terminates_or_finishes_existing_sessions_by_policy_and_fault_terminates_both() {
-    for (expiry, should_cancel) in [
-        (SessionExpiry::Terminate, true),
-        (SessionExpiry::Finish, false),
-    ] {
-        let temp = tempfile::Builder::new()
-            .prefix("mcp-host-expiry-")
-            .tempdir()
-            .unwrap();
-        let mut policy = Policy::default();
-        policy.enabled = true;
-        policy.session_expiry = expiry;
-        let mut owner = Owner::create().unwrap();
-        let lease = Lease {
-            generation: 1,
-            deadline_ms: elapsed_ms() + 800,
-        };
-        let mut frame = Control {
-            sequence: 0,
-            issued_elapsed_ms: 0,
-            heartbeat_ms: 0,
-            revision: revision(&policy).unwrap(),
-            policy,
-            mode: Mode::HostControl,
-            lease,
-            recovery: 0,
-            healthy: true,
-            acks: Vec::new(),
-        };
-        owner.publish(&frame).unwrap();
-        let mut runtime = Runtime::attach(
-            temp.path().to_owned(),
-            &owner.descriptor().unwrap(),
-            Mode::HostControl,
-        )
-        .unwrap();
-        let permit = runtime.prepare_host_action().unwrap();
-        let session = runtime.begin_host_session(permit).unwrap();
-        let input = runtime.prepare_host_action().unwrap();
-        assert!(!session.cancellation().is_cancelled());
-        let remaining = lease.deadline_ms.saturating_sub(elapsed_ms());
-        thread::sleep(Duration::from_millis(remaining + 25));
-        runtime.heartbeat();
-        assert_eq!(session.cancellation().is_cancelled(), should_cancel);
-        assert!(runtime.authorize_host_input(input, &session).is_err());
-        assert!(runtime.prepare_host_action().is_err());
-        frame.lease.revoke().unwrap();
-        frame.healthy = false;
-        owner.publish(&frame).unwrap();
-        runtime.heartbeat();
-        assert!(session.cancellation().is_cancelled());
-    }
-}
-
-#[test]
-fn disabled_lease_policy_requires_host_mode_and_runtime_drop_signals_shutdown() {
+fn signed_channel_requires_host_mode_and_runtime_drop_signals_shutdown() {
     let temp = tempfile::Builder::new()
         .prefix("mcp-host-owner-")
         .tempdir()
@@ -209,7 +132,7 @@ fn job_fixture_waits_for_test_owner() {
 }
 
 #[test]
-fn revoked_grant_can_stop_only_its_owned_bounded_windows_job() {
+fn channel_loss_can_stop_only_its_owned_bounded_windows_job() {
     let temp = tempfile::Builder::new()
         .prefix("mcp-host-job-")
         .tempdir()
@@ -222,9 +145,6 @@ fn revoked_grant_can_stop_only_its_owned_bounded_windows_job() {
     let descriptor = authority.begin(Mode::HostControl).unwrap();
     let mut runtime = Runtime::attach(directory.clone(), &descriptor, Mode::HostControl).unwrap();
     authority.tick();
-    authority
-        .grant(1, authority.grant_target().unwrap())
-        .unwrap();
     let permit = runtime.prepare_host_action().unwrap();
     let job = Job::host_session().unwrap();
     let limits = job.limits().unwrap();
@@ -264,7 +184,7 @@ fn revoked_grant_can_stop_only_its_owned_bounded_windows_job() {
             .contains(&job.active_processes().unwrap())
     );
     assert!(child.try_wait().unwrap().is_none());
-    authority.revoke().unwrap();
+    authority.close();
     runtime.heartbeat();
     assert!(session.cancellation().is_cancelled());
     job.terminate().unwrap();

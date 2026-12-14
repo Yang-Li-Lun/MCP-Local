@@ -566,7 +566,11 @@ pub(super) fn read(
         let mut index = 0;
         while let Some(values) = rows.row()? {
             ensure!(index < MAX_UNITS, "{LIMIT}");
-            page.add(json!({"table":name, "row":index}), &spaced_json(&values)?)?;
+            page.add_columns(
+                json!({"table":name, "row":index}),
+                columns.iter().map(|c| c.name.as_str()),
+                values,
+            )?;
             index += 1;
         }
         return Ok(Some(columns));

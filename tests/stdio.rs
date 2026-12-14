@@ -225,6 +225,104 @@ fn host_cli_requires_a_signed_local_channel_before_state_access() {
 }
 
 #[test]
+fn source_context_survives_text_and_document_paging() {
+    let fixture = fixture();
+    let root = fixture.path().join("shared");
+    let sample = "fixture-only-value";
+    fs::write(
+        root.join("notes.txt"),
+        format!(
+            "public line\n-----BEGIN PRIVATE KEY-----\n{sample}\n-----END PRIVATE KEY-----\nafter\n"
+        ),
+    )
+    .unwrap();
+    fs::write(
+        root.join("fields.json"),
+        json!(["ordinary", {"nested":{"password":sample.repeat(200)}}]).to_string(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("rows.csv"),
+        format!("label,password\nordinary,x {sample}\n"),
+    )
+    .unwrap();
+    fs::write(
+        root.join("item.xml"),
+        format!("<item><password>x {sample}</password></item>"),
+    )
+    .unwrap();
+    fs::write(root.join("key.json"), json!({"value":format!("-----BEGIN PRIVATE KEY-----\n{}\n-----END PRIVATE KEY-----",sample.repeat(175))}).to_string()).unwrap();
+    let state = fixture.path().join("appdata/MCP-Local-Rust");
+    fs::create_dir(&state).unwrap();
+    let mut peer = Peer::new(&fixture);
+    for (enabled, strategy) in [(true, "mask"), (true, "block"), (false, "mask")] {
+        let rules = ["password", "private_key"].map(
+            |rule| json!({"id":rule,"kind":"builtin","pattern":rule,"enabled":true,"risk":"high"}),
+        );
+        fs::write(state.join("security-policy.json"), json!({"version":1,"enabled":enabled,"detector_enabled":true,"response_guard":true,"strategy":strategy,"rules":rules}).to_string()).unwrap();
+        let safe = peer.success(
+            "read_file",
+            json!({"path":"notes.txt","start_line":1,"line_count":1}),
+        );
+        assert!(safe.to_string().contains("public line"));
+        let safe = peer.success(
+            "read_document",
+            json!({"path":"fields.json","start":0,"limit":1}),
+        );
+        assert!(safe.to_string().contains("ordinary"));
+        for (tool, args) in [
+            (
+                "read_file",
+                json!({"path":"notes.txt","start_line":3,"line_count":1}),
+            ),
+            (
+                "read_file_ranges",
+                json!({"path":"notes.txt","ranges":[{"start_line":3,"line_count":1}]}),
+            ),
+            (
+                "read_files",
+                json!({"files":[{"path":"notes.txt","start_line":3,"line_count":1}]}),
+            ),
+            (
+                "read_document",
+                json!({"path":"fields.json","start":2,"limit":1}),
+            ),
+            (
+                "read_document",
+                json!({"path":"key.json","start":1,"limit":1}),
+            ),
+            (
+                "read_document",
+                json!({"path":"rows.csv","format_hint":"CSV"}),
+            ),
+            (
+                "read_document",
+                json!({"path":"item.xml","format_hint":"XML"}),
+            ),
+            (
+                "search_text",
+                json!({"query":"public line","context_lines":2}),
+            ),
+        ] {
+            let response = peer.call(tool, args);
+            let blocked = enabled && strategy == "block";
+            assert_eq!(response["isError"], blocked, "{tool}");
+            if blocked {
+                assert!(
+                    response.to_string().contains("SECURITY_RESPONSE_BLOCKED"),
+                    "{tool}"
+                );
+            }
+            assert_eq!(
+                response.to_string().contains(sample),
+                !enabled,
+                "{tool}, enabled={enabled}, {strategy}"
+            );
+        }
+    }
+}
+
+#[test]
 fn standalone_policy_guards_real_stdio_and_latches_policy_loss() {
     let fixture = fixture();
     let root = fixture.path().join("shared");

@@ -316,7 +316,21 @@ pub fn inspect(
         expected.is_none_or(|expected| expected == digest),
         "FORMAT_SOURCE_CHANGED：來源 SHA-256 已變更，請重新開始分頁。"
     );
+    let document = matches!(&operation, Operation::Document { .. });
     let mut result = parser::parse(operation, content, budget)?;
+    if document
+        && let Some(marker) = result
+            .as_object_mut()
+            .and_then(|fields| fields.remove("masked_source_rules"))
+    {
+        let matched: crate::security::guard::SourceRules = serde_json::from_value(marker)?;
+        ensure!(
+            (!matched.password || budget.source_rules.password)
+                && (!matched.private_key || budget.source_rules.private_key),
+            "FORMAT_INVALID"
+        );
+        budget.source_matches = matched;
+    }
     result["source_sha256"] = json!(digest);
     result["path"] = json!(path);
     Ok(result)

@@ -44,13 +44,6 @@ pub enum Strategy {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SessionExpiry {
-    Terminate,
-    Finish,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum RuleKind {
     Builtin,
     Literal,
@@ -71,12 +64,9 @@ pub struct Rule {
 pub struct Policy {
     version: u8,
     pub enabled: bool,
-    pub host_authorization: bool,
     pub detector_enabled: bool,
     pub response_guard: bool,
     pub strategy: Strategy,
-    pub session_expiry: SessionExpiry,
-    pub max_lease_minutes: u8,
     pub rules: Vec<Rule>,
 }
 
@@ -85,12 +75,9 @@ impl Default for Policy {
         Self {
             version: 1,
             enabled: false,
-            host_authorization: true,
             detector_enabled: true,
             response_guard: true,
             strategy: Strategy::Mask,
-            session_expiry: SessionExpiry::Terminate,
-            max_lease_minutes: 15,
             rules: BUILTINS
                 .into_iter()
                 .map(|name| Rule {
@@ -112,10 +99,6 @@ impl Default for Policy {
 impl Policy {
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "SECURITY_POLICY_SCHEMA：政策版本無效。");
-        ensure!(
-            (1..=60).contains(&self.max_lease_minutes),
-            "SECURITY_POLICY_DURATION：授權上限為 1 至 60 分鐘。"
-        );
         ensure!(
             !self.enabled || !self.response_guard || self.detector_enabled,
             "SECURITY_POLICY_DEPENDENCY：回傳防護需要啟用偵測器。"
@@ -197,7 +180,13 @@ impl Store {
             "SECURITY_POLICY_SIZE：政策超出容量。"
         );
         let invalid = |_| anyhow::anyhow!(INVALID);
-        let value = storage::parse_unique(&bytes).map_err(invalid)?;
+        let mut value = storage::parse_unique(&bytes).map_err(invalid)?;
+        if let Some(fields) = value.as_object_mut() {
+            // V1 files may still contain the retired host authorization options.
+            for field in ["host_authorization", "session_expiry", "max_lease_minutes"] {
+                fields.remove(field);
+            }
+        }
         let policy: Policy = serde_json::from_value(value).map_err(|_| anyhow::anyhow!(INVALID))?;
         policy.validate().map_err(invalid)?;
         Ok(Snapshot {

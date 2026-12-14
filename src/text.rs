@@ -1,4 +1,5 @@
 use std::{
+    borrow::Cow,
     collections::VecDeque,
     io::{self, Write},
 };
@@ -101,6 +102,7 @@ struct Window {
     chars: usize,
     returned: u64,
     full: bool,
+    masked: bool,
 }
 
 pub fn ranges(root: &Root, path: &str, ranges: Vec<Range>, budget: &mut Budget) -> Result<Value> {
@@ -122,14 +124,18 @@ pub fn ranges(root: &Root, path: &str, ranges: Vec<Range>, budget: &mut Budget) 
             chars: 0,
             returned: 0,
             full: false,
+            masked: false,
         })
         .collect();
     let mut total_lines = 0;
-    for (index, text) in lines(decode(&data)?).enumerate() {
+    let source = decode(&data)?;
+    let mut pem = crate::security::guard::pem_sections(source).peekable();
+    for (index, text) in lines(source).enumerate() {
         if index % 512 == 0 {
             budget.check()?;
         }
         let number = index as u64 + 1;
+        let mut protected = None;
         total_lines = number;
         for window in &mut windows {
             let Some(offset) = number.checked_sub(window.range.start_line) else {
@@ -153,7 +159,19 @@ pub fn ranges(root: &Root, path: &str, ranges: Vec<Range>, budget: &mut Budget) 
                     window.rendered.push('\n');
                 }
                 window.rendered.push_str(&prefix);
-                window.rendered.push_str(text);
+                let projected = protected.get_or_insert_with(|| {
+                    if budget.source_rules.private_key {
+                        crate::security::guard::mask_fragment(
+                            text,
+                            text.as_ptr().addr() - source.as_ptr().addr(),
+                            &mut pem,
+                        )
+                    } else {
+                        Cow::Borrowed(text)
+                    }
+                });
+                window.rendered.push_str(projected);
+                window.masked |= matches!(projected, Cow::Owned(_));
                 window.chars += cost;
                 window.returned += 1;
             }
@@ -175,6 +193,7 @@ pub fn ranges(root: &Root, path: &str, ranges: Vec<Range>, budget: &mut Budget) 
             truncated = true;
         } else {
             used += cost;
+            budget.source_matches.private_key |= window.masked;
         }
         truncated |= window.full;
         results.push(json!({
@@ -261,6 +280,7 @@ pub fn batch(root: &Root, files: &[Value], maximum: usize, budget: &mut Budget) 
         budget.check()?;
         let skip_capacity =
             || json!({"index": index, "skipped_reason": "已達本次總輸出容量上限。"});
+        let prior = budget.source_matches.private_key;
         let mut row = if truncated {
             skip_capacity()
         } else if let Some((path, range)) = request {
@@ -280,6 +300,7 @@ pub fn batch(root: &Root, files: &[Value], maximum: usize, budget: &mut Budget) 
             rendered.len() + 4 * (rendered.bytes().filter(|&b| b == b'\n').count() + 1) + 2;
         if used + cost + (files.len() - index - 1) * 512 > maximum {
             truncated = true;
+            budget.source_matches.private_key = prior;
             row = skip_capacity();
             cost = 512;
         }
@@ -388,15 +409,16 @@ fn matches_in_line(
     Ok(results)
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Preview<'a> {
     number: usize,
-    text: &'a str,
+    text: Cow<'a, str>,
     truncated: bool,
+    masked: bool,
 }
 
 impl Preview<'_> {
-    fn json(self) -> Value {
+    fn json(&self) -> Value {
         json!({"line": self.number, "text": self.text, "line_truncated": self.truncated})
     }
 }
@@ -407,7 +429,7 @@ fn search_snapshot(
     needles: &[String],
     limits: &[usize],
     context: usize,
-    budget: &Budget,
+    budget: &mut Budget,
 ) -> Result<Option<Vec<Vec<Value>>>> {
     let Ok(source) = decode(data) else {
         return Ok(None);
@@ -416,6 +438,7 @@ fn search_snapshot(
     let mut pending = Vec::<(usize, usize, usize)>::new();
     let mut groups = vec![Vec::<Value>::new(); needles.len()];
     let mut needed = vec![true; needles.len()];
+    let mut pem = crate::security::guard::pem_sections(source).peekable();
     for (index, line) in lines(source).enumerate() {
         if index % 512 == 0 {
             budget.check()?;
@@ -423,41 +446,66 @@ fn search_snapshot(
         if pending.is_empty() && !needed.contains(&true) {
             break;
         }
-        let (preview, truncated) = preview(line);
+        let original = line;
+        let line_offset = line.as_ptr().addr() - data.as_ptr().addr();
+        let line = if budget.source_rules.private_key {
+            crate::security::guard::mask_fragment(
+                line,
+                line.as_ptr().addr() - source.as_ptr().addr(),
+                &mut pem,
+            )
+        } else {
+            Cow::Borrowed(line)
+        };
+        let (snippet, truncated) = match &line {
+            Cow::Borrowed(line) => {
+                let (snippet, truncated) = preview(line);
+                (Cow::Borrowed(snippet), truncated)
+            }
+            Cow::Owned(line) => {
+                let (snippet, truncated) = preview(line);
+                (Cow::Owned(snippet.to_owned()), truncated)
+            }
+        };
+        let projected = matches!(line, Cow::Owned(_));
+        let preview_masked = projected && snippet != preview(original).0;
         let row = Preview {
             number: index + 1,
-            text: preview,
+            text: snippet,
             truncated,
+            masked: preview_masked,
         };
         pending.retain(|&(group, row_index, until)| {
+            if row.masked {
+                groups[group][row_index]["masked_source"] = true.into();
+            }
             groups[group][row_index]["context"]
                 .as_array_mut()
                 .unwrap()
                 .push(row.json());
             index < until
         });
-        let line_offset = line.as_ptr().addr() - data.as_ptr().addr();
         for (group, found) in
-            matches_in_line(line, needles, &needed, truncated, line_offset, budget)?
+            matches_in_line(&line, needles, &needed, truncated, line_offset, budget)?
                 .into_iter()
                 .enumerate()
         {
             let Some(found) = found else { continue };
             let mut matched = row.json();
+            if row.masked
+                || (projected && truncated && found.contains('█'))
+                || (context > 0 && previous.iter().any(|p| p.masked))
+            {
+                matched["masked_source"] = true.into();
+            }
             matched["path"] = json!(relative);
             if truncated {
                 matched["match_snippet"] = json!(found);
                 matched["snippet_format"] = json!("casefolded_text");
             }
             if context > 0 {
-                matched["context"] = Value::Array(
-                    previous
-                        .iter()
-                        .copied()
-                        .chain([row])
-                        .map(Preview::json)
-                        .collect(),
-                );
+                matched["context"] =
+                    Value::Array(previous.iter().chain([&row]).map(Preview::json).collect());
                 pending.push((group, groups[group].len(), index + context));
             }
             groups[group].push(matched);
@@ -531,11 +579,16 @@ pub fn search(
             };
             scanned_files += 1;
             for (index, rows) in candidates.into_iter().enumerate() {
-                for row in rows {
+                for mut row in rows {
                     if groups[index].len() == limit {
                         group_truncated[index] = true;
                         break;
                     }
+                    let masked = row
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("masked_source")
+                        .is_some();
                     let encoded = spaced_json(&row)?;
                     let size = if multi {
                         encoded.len()
@@ -551,6 +604,7 @@ pub fn search(
                     }
                     used += size;
                     count += 1;
+                    budget.source_matches.private_key |= masked;
                     groups[index].push(row);
                 }
             }

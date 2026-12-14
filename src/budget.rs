@@ -10,6 +10,8 @@ pub const MAX_WORKERS: usize = 4;
 pub const MAX_OUTPUT: usize = 2 * 1024 * 1024;
 
 pub struct Budget {
+    pub source_rules: crate::security::guard::SourceRules,
+    pub source_matches: crate::security::guard::SourceRules,
     deadline: Instant,
     cancel: CancellationToken,
     bytes: usize,
@@ -20,6 +22,8 @@ pub struct Budget {
 impl Budget {
     pub fn new(cancel: CancellationToken) -> Self {
         Self {
+            source_rules: Default::default(),
+            source_matches: Default::default(),
             deadline: Instant::now() + TIMEOUT,
             cancel,
             bytes: 0,

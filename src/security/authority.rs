@@ -10,15 +10,15 @@ use zeroize::Zeroizing;
 use super::{
     audit::{Audit, Event, FaultCause, Kind},
     channel::{
-        Ack, Busy, Control, FRESH_MS, Identity, Lease, Mode, Owner, Report, Status, awake_ms,
-        elapsed_ms, fresh, revision,
+        Ack, Busy, Control, FRESH_MS, Identity, Mode, Owner, Report, Status, awake_ms, elapsed_ms,
+        fresh, revision,
     },
     guard::Guard,
     policy::{Policy, Risk, Snapshot, Store},
 };
 
 pub type Shared = Arc<Mutex<Authority>>;
-const UNCONFIRMED: &str = "SECURITY_UNCONFIRMED：安全政策、事件或本機通訊異常，授權已撤銷。";
+const UNCONFIRMED: &str = "SECURITY_UNCONFIRMED：安全政策、事件或本機通訊異常，安全操作已停止。";
 const PAGE_ACKS: usize = 256;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,8 +32,6 @@ pub enum Effective {
 pub struct View {
     pub effective: Effective,
     pub reports: Vec<Report>,
-    pub lease: Lease,
-    pub can_grant: bool,
     pub can_recover: bool,
 }
 
@@ -41,16 +39,8 @@ pub struct Authority {
     store: Store,
     audit: Audit,
     active: Option<Active>,
-    epoch: u64,
     approved: Option<Snapshot>,
     cold_fault: bool,
-}
-
-#[derive(PartialEq, Eq)]
-pub struct GrantTarget {
-    epoch: u64,
-    revision: String,
-    generation: u64,
 }
 
 struct Received {
@@ -80,7 +70,6 @@ impl Authority {
             store,
             audit,
             active: None,
-            epoch: 0,
             approved,
             cold_fault,
         }
@@ -114,12 +103,10 @@ impl Authority {
         let mut active = Active {
             control: Control {
                 sequence: 0,
-                issued_elapsed_ms: 0,
                 heartbeat_ms: 0,
                 mode,
                 revision: revision(&saved.policy)?,
                 policy: saved.policy.clone(),
-                lease: Lease::default(),
                 recovery: 0,
                 healthy: true,
                 acks: Vec::new(),
@@ -133,10 +120,6 @@ impl Authority {
         };
         active.publish()?;
         let descriptor = active.owner.descriptor()?;
-        self.epoch = self
-            .epoch
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!(UNCONFIRMED))?;
         self.active = Some(active);
         Ok(descriptor)
     }
@@ -154,10 +137,11 @@ impl Authority {
 
     pub fn close(&mut self) {
         if let Some(active) = &mut self.active {
-            let revoked = active.revoke(&self.audit, Kind::AuthorizationRevoked);
+            let was_healthy = active.control.healthy;
+            active.control.healthy = false;
+            let closed = active.publish();
             let collected = active.collect(&self.audit);
-            self.cold_fault |=
-                !active.control.healthy || revoked.is_err() || !matches!(collected, Ok(false));
+            self.cold_fault |= !was_healthy || closed.is_err() || !matches!(collected, Ok(false));
         }
         self.active = None;
     }
@@ -193,7 +177,6 @@ impl Authority {
         );
         // Withdraw permission before touching disk, including when a later write fails.
         active.control.healthy = false;
-        active.control.lease.revoke()?;
         if let Err(error) = active.publish() {
             active.trip(&self.audit, FaultCause::from_error(&error));
             return Err(error.context(UNCONFIRMED));
@@ -222,8 +205,6 @@ impl Authority {
                     Effective::NoClient
                 },
                 reports: Vec::new(),
-                lease: Lease::default(),
-                can_grant: false,
                 can_recover: self.cold_fault,
             };
         };
@@ -231,64 +212,8 @@ impl Authority {
         View {
             effective,
             reports: active.reports.clone(),
-            lease: active.control.lease,
-            can_grant: active.can_grant(),
             can_recover: effective == Effective::Fault,
         }
-    }
-
-    pub fn grant_target(&self) -> Result<GrantTarget> {
-        let active = self
-            .active
-            .as_ref()
-            .filter(|active| active.can_grant())
-            .ok_or_else(|| anyhow::anyhow!("HOST_AUTH_UNCONFIRMED：需要已確認的主機控制連線。"))?;
-        Ok(GrantTarget {
-            epoch: self.epoch,
-            revision: active.control.revision.clone(),
-            generation: active.control.lease.generation,
-        })
-    }
-
-    pub fn grant(&mut self, minutes: u8, target: GrantTarget) -> Result<()> {
-        self.tick();
-        ensure!(
-            self.grant_target()? == target,
-            "HOST_AUTH_CHANGED：連線或政策已變更，請重新確認。"
-        );
-        let active = self
-            .active
-            .as_mut()
-            .ok_or_else(|| anyhow::anyhow!("HOST_AUTH_UNCONFIRMED"))?;
-        ensure!(
-            active.can_grant(),
-            "HOST_AUTH_UNCONFIRMED：需要已確認的主機控制連線。"
-        );
-        ensure!(
-            (1..=active.control.policy.max_lease_minutes).contains(&minutes),
-            "HOST_AUTH_DURATION：授權時間超過上限。"
-        );
-        self.audit
-            .append(Event::new(Kind::AuthorizationGranted, Risk::High, 1)?)?;
-        active.control.lease.revoke()?;
-        active.control.lease.deadline_ms = elapsed_ms()
-            .checked_add(u64::from(minutes) * 60_000)
-            .ok_or_else(|| anyhow::anyhow!(UNCONFIRMED))?;
-        if let Err(error) = active.publish() {
-            active.trip(&self.audit, FaultCause::from_error(&error));
-            return Err(error.context(UNCONFIRMED));
-        }
-        Ok(())
-    }
-
-    pub fn revoke(&mut self) -> Result<()> {
-        if let Some(active) = &mut self.active {
-            if let Err(error) = active.revoke(&self.audit, Kind::AuthorizationRevoked) {
-                active.trip(&self.audit, FaultCause::from_error(&error));
-                return Err(error);
-            }
-        }
-        Ok(())
     }
 
     pub fn recover(&mut self) -> Result<()> {
@@ -343,7 +268,6 @@ impl Active {
             report.status == Status::Ready
                 && fresh(report.heartbeat_ms, FRESH_MS)
                 && report.revision == self.control.revision
-                && report.generation == self.control.lease.generation
                 && report.recovery == self.control.recovery
         };
         match live.next() {
@@ -351,13 +275,6 @@ impl Active {
             Some(first) if ready(first) && live.all(ready) => Effective::Confirmed,
             Some(_) => Effective::Waiting,
         }
-    }
-
-    fn can_grant(&self) -> bool {
-        self.control.mode == Mode::HostControl
-            && self.control.policy.enabled
-            && self.control.policy.host_authorization
-            && self.effective() == Effective::Confirmed
     }
 
     fn update(&mut self, store: &Store, audit: &Audit) -> Result<()> {
@@ -377,23 +294,6 @@ impl Active {
                 }),
             "SECURITY_RUNTIME_FAULT"
         );
-        if self.control.lease.deadline_ms != 0 {
-            if self.control.lease.remaining() == 0 {
-                self.revoke(audit, Kind::AuthorizationExpired)?;
-            } else {
-                let mut live = self
-                    .reports
-                    .iter()
-                    .filter(|report| report.status != Status::Closed);
-                let ready = |report: &Report| {
-                    report.status == Status::Ready && fresh(report.heartbeat_ms, FRESH_MS)
-                };
-                ensure!(
-                    live.next().is_some_and(ready) && live.all(ready),
-                    "SECURITY_CHANNEL_STALE"
-                );
-            }
-        }
         self.publish()
     }
 
@@ -485,21 +385,9 @@ impl Active {
         Ok(reported_loss)
     }
 
-    fn revoke(&mut self, audit: &Audit, kind: Kind) -> Result<()> {
-        if self.control.lease.deadline_ms != 0 {
-            self.control.lease.revoke()?;
-            self.publish()?;
-            audit.append(Event::new(kind, Risk::Low, 1)?)?;
-        }
-        Ok(())
-    }
-
     fn trip(&mut self, audit: &Audit, cause: FaultCause) {
         let was_healthy = self.control.healthy;
         self.control.healthy = false;
-        if self.control.lease.deadline_ms != 0 {
-            let _ = self.control.lease.revoke();
-        }
         let _ = self.publish();
         if was_healthy && let Ok(event) = Event::channel_failed(cause) {
             let _ = audit.append(event);
@@ -507,7 +395,6 @@ impl Active {
     }
 
     fn resume(&mut self) -> Result<()> {
-        self.control.lease.revoke()?;
         self.control.recovery = self
             .control
             .recovery
@@ -527,7 +414,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn suspend_preserves_heartbeats_but_expires_host_lease() {
+    fn suspend_preserves_the_managed_host_connection() {
         // Exercise both wake orders. Each thread has its own simulated suspend interval.
         for desktop_first in [true, false] {
             std::thread::spawn(move || {
@@ -535,7 +422,6 @@ mod tests {
                 let mut authority = Authority::new(directory.path().to_owned());
                 let mut policy = Policy::default();
                 policy.enabled = true;
-                policy.host_authorization = true;
                 authority.save(policy, "").unwrap();
                 let descriptor = authority.begin(Mode::HostControl).unwrap();
                 let mut runtime = super::super::Runtime::attach(
@@ -545,9 +431,6 @@ mod tests {
                 )
                 .unwrap();
                 authority.tick();
-                authority
-                    .grant(1, authority.grant_target().unwrap())
-                    .unwrap();
                 runtime.heartbeat();
                 assert!(runtime.prepare_host_action().is_ok());
 
@@ -562,21 +445,12 @@ mod tests {
                 let view = authority.view();
                 assert!(matches!(view.effective, Effective::Confirmed));
                 assert_eq!(view.reports.len(), 1);
-                assert!(!view.reports[0].host_authorized);
-                assert_eq!(view.lease.deadline_ms, 0);
-                assert!(runtime.prepare_host_action().is_err());
+                assert!(runtime.prepare_host_action().is_ok());
                 assert!(!matches!(
                     runtime.protect(|| Ok(serde_json::json!({"ok": true}))),
                     super::super::Output::Blocked(_)
                 ));
                 let events = authority.audit.load().unwrap();
-                assert_eq!(
-                    events
-                        .iter()
-                        .filter(|r| r.event.kind == Kind::AuthorizationExpired)
-                        .count(),
-                    1
-                );
                 assert!(!events.iter().any(|r| r.event.kind == Kind::ChannelFailed));
             })
             .join()
@@ -605,41 +479,5 @@ mod tests {
         let (_, policy) =
             super::super::channel::Client::attach(&descriptor, Mode::ReadOnly).unwrap();
         assert!(policy.policy.enabled);
-    }
-
-    #[test]
-    fn elapsed_grant_is_revoked_and_audited_once() {
-        let directory = tempfile::tempdir().unwrap();
-        let mut authority = Authority::new(directory.path().to_owned());
-        let mut policy = Policy::default();
-        policy.enabled = true;
-        authority.save(policy, "").unwrap();
-        let descriptor = authority.begin(Mode::HostControl).unwrap();
-        let mut runtime = super::super::Runtime::attach(
-            directory.path().to_owned(),
-            &descriptor,
-            Mode::HostControl,
-        )
-        .unwrap();
-        authority.tick();
-        let target = authority.grant_target().unwrap();
-        authority.grant(1, target).unwrap();
-        runtime.heartbeat();
-        authority.active.as_mut().unwrap().control.lease.deadline_ms =
-            elapsed_ms().saturating_sub(1);
-        authority.tick();
-        runtime.heartbeat();
-        authority.tick();
-        assert_eq!(authority.view().lease.remaining(), 0);
-        assert_eq!(authority.view().effective, Effective::Confirmed);
-        assert!(!authority.view().reports[0].host_authorized);
-        let events = authority.audit.load().unwrap();
-        assert_eq!(
-            events
-                .iter()
-                .filter(|row| row.event.kind == Kind::AuthorizationExpired)
-                .count(),
-            1
-        );
     }
 }

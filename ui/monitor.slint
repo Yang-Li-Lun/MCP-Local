@@ -23,6 +23,67 @@ export struct RequestCounts {
     failed: int,
 }
 
+export struct RequestTrend {
+    minutes: [int],
+    peak: int,
+    total: string,
+}
+
+component TrafficChart inherits VerticalLayout {
+    in property <RequestTrend> trend;
+    private property <int> n: trend.minutes.length;
+    private property <int> hover-age: 59 - clamp(round((hover.mouse-x - 3px) / max(1px, plot.dx)), 0, 59);
+    private property <int> hovered-count: hover.has-hover && hover-age < n ? trend.minutes[n - 1 - hover-age] : 0;
+    private property <int> current-count: n > 0 ? trend.minutes[n - 1] : 0;
+    private property <color> ink: WindowsContrast.colors.active ? Palette.foreground : MonitorColors.dark ? #75cdee : #146988;
+    spacing: 3px;
+    HorizontalLayout {
+        Text { text: "每分鐘擷取請求"; font-weight: 600; horizontal-stretch: 1; }
+        Text {
+            text: root.n == 0 ? "近 60 分鐘無請求" : root.hovered-count > 0
+                ? (root.hover-age == 0 ? "本分鐘" : root.hover-age + " 分鐘前") + "  " + root.hovered-count + " 次"
+                : (root.current-count > 0 ? "本分鐘 " + root.current-count + " 次   ·   " : "") + "近 60 分鐘 " + root.trend.total + " 次";
+        }
+    }
+    HorizontalLayout {
+        spacing: 8px;
+        VerticalLayout {
+            Text { text: "" + max(1, root.trend.peak); font-size: 12px; }
+            Rectangle { vertical-stretch: 1; }
+            Text { text: "0"; font-size: 12px; }
+        }
+        plot := Rectangle {
+            height: 48px; horizontal-stretch: 1;
+            property <float> scale: max(1, root.trend.peak);
+            property <length> dx: (self.width - 6px) / 59;
+            property <length> dy: self.height - 6px;
+            for fraction in [0, 1]: Rectangle {
+                y: 3px + fraction * plot.dy; width: parent.width; height: 1px;
+                background: Palette.foreground.with-alpha(0.20);
+            }
+            for sample[i] in root.trend.minutes: segment := Rectangle {
+                x: 3px + (60 - root.n + i) * plot.dx; width: plot.dx; height: parent.height;
+                property <length> point-y: 3px + plot.dy * (1 - sample / plot.scale);
+                if sample > 0 && i + 1 < root.n && root.trend.minutes[i + 1] > 0: Path {
+                    width: parent.width; height: parent.height;
+                    fit: preserve;
+                    stroke: root.ink; stroke-width: 2px;
+                    MoveTo { x: 0; y: segment.point-y / 1px; }
+                    LineTo { x: plot.dx / 1px; y: (3px + plot.dy * (1 - root.trend.minutes[i + 1] / plot.scale)) / 1px; }
+                }
+                if sample > 0: Rectangle {
+                    x: -3px; y: parent.point-y - 3px; width: 6px; height: 6px; border-radius: 3px; background: root.ink;
+                }
+            }
+            hover := TouchArea {}
+        }
+    }
+    HorizontalLayout {
+        Text { text: "59 分鐘前"; font-size: 12px; horizontal-stretch: 1; }
+        Text { text: "本分鐘"; font-size: 12px; }
+    }
+}
+
 struct MonitorMetric {
     label: string,
     value: string,
@@ -380,6 +441,7 @@ export component RequestMonitor inherits FocusScope {
     in property <string> health;
     in property <string> link: "未連線";
     in property <RequestCounts> counts;
+    in property <RequestTrend> trend;
     in property <bool> capture-issues;
     in-out property <string> search;
     in-out property <int> status-filter: 0;
@@ -472,6 +534,7 @@ export component RequestMonitor inherits FocusScope {
                     spacing: 16px;
                     for metric in root.metrics: MonitorStat { metric: metric; }
                 }
+                TrafficChart { trend: root.trend; }
                 HorizontalLayout {
                     spacing: 8px;
                     LineEdit {

@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 use crate::{
     connection::{Connection, Event},
     desktop_store::{Config, Conflict, Revision, Snapshot, Store},
-    monitor::{Bus, Record, Status, presentation},
+    monitor::{Bus, Record, Status, TREND_MINUTES, presentation},
     native_tray::{Tray, TrayEvent},
     security::channel::Mode,
     settings::{ReaderSettings, fold},
@@ -1582,7 +1582,6 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
                 return;
             }
             let mut current = state.borrow_mut();
-            security::reflect(&ui, &current.authority);
             if current.connection.is_some() || current.retry.waiting() {
                 current.cancel_retry(&ui);
                 current.stop(&ui, false);
@@ -1809,6 +1808,8 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
         let state = state.clone();
         let history = history.clone();
         let mut appearance_checked = Instant::now();
+        let mut last_trend = Vec::new();
+        let mut trend_checked = Instant::now() - Duration::from_secs(1);
         let mut backdrop_checked = Instant::now() - Duration::from_secs(1);
         timer.start(TimerMode::Repeated, Duration::from_millis(200), move || {
             let Some(ui) = weak.upgrade() else { return };
@@ -2007,6 +2008,35 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
                 }
             }
             state.advance_retry(&ui, &history.borrow(), Instant::now());
+            if trend_checked.elapsed() >= Duration::from_secs(1) {
+                trend_checked = Instant::now();
+                if ui.get_page() == 5 {
+                    security::reflect(&ui, &state.authority);
+                }
+                if let Some(samples) = history.borrow().bus.request_trend()
+                    && samples != last_trend
+                {
+                    let mut values = if samples.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![0; TREND_MINUTES]
+                    };
+                    for &(age, count) in &samples {
+                        values[TREND_MINUTES - 1 - age] = i32::try_from(count).unwrap_or(i32::MAX);
+                    }
+                    let total: u128 = samples.iter().map(|&(_, count)| u128::from(count)).sum();
+                    let trend = RequestTrend {
+                        peak: values.iter().copied().max().unwrap_or_default(),
+                        total: total.to_string().into(),
+                        minutes: ModelRc::new(VecModel::from(values)),
+                    };
+                    ui.set_record_trend(trend.clone());
+                    if let Some(monitor) = weak_monitor.upgrade() {
+                        monitor.set_record_trend(trend);
+                    }
+                    last_trend = samples;
+                }
+            }
             let link: SharedString = history
                 .borrow()
                 .link_status(state.connection.is_some(), state.connection_failed)

@@ -64,23 +64,43 @@ impl<T> Drop for GuardedTransport<T> {
 fn protect(item: &mut TxJsonRpcMessage<RoleServer>, runtime: &mut Runtime) -> bool {
     match item {
         JsonRpcMessage::Response(message) => {
-            let revision = if let ServerResult::CallToolResult(result) = &mut message.result
+            let (revision, source) = if let ServerResult::CallToolResult(result) =
+                &mut message.result
                 && let Some(meta) = &mut result.meta
-                && let Some(revision) = meta.0.remove(SESSION_REVISION)
             {
+                let revision = meta.0.remove(SESSION_REVISION);
+                let source = meta.0.remove(super::SOURCE_REVIEW);
                 if meta.0.is_empty() {
                     result.meta = None;
                 }
-                Some(revision)
+                (revision, source)
             } else {
-                None
+                (None, None)
+            };
+            let source = source.map(serde_json::from_value).transpose();
+            let Ok(source) = source else {
+                message.result =
+                    ServerResult::CallToolResult(CallToolResult::error(vec![ContentBlock::text(
+                        SCAN_FAILED_TEXT,
+                    )]));
+                return true;
             };
             message.result = match runtime.protect_response(
                 revision.as_ref().map(|value| value.as_str().unwrap_or("")),
+                source.as_ref(),
                 || serde_json::to_value(&message.result),
             ) {
                 Output::Unchanged => return true,
                 Output::Payload(payload) => ServerResult::CustomResult(CustomResult::new(payload)),
+                Output::Blocked(reason)
+                    if !matches!(message.result, ServerResult::CallToolResult(_)) =>
+                {
+                    *item = JsonRpcMessage::error(
+                        ErrorData::internal_error(reason.message(), None),
+                        Some(message.id.clone()),
+                    );
+                    return true;
+                }
                 Output::Blocked(reason) => ServerResult::CallToolResult(CallToolResult::error(
                     vec![ContentBlock::text(reason.message())],
                 )),

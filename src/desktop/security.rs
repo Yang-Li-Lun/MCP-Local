@@ -8,17 +8,15 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use serde_json::json;
 use slint::{ComponentHandle, Model, ModelRc, SharedString, StandardListViewItem, VecModel};
 
 use crate::{
     listing::hex,
     security::{
-        audit::{Audit, Event, Kind, Row},
+        audit::{Audit, Kind, Row},
         authority::{Authority, Effective, Shared},
-        channel::{self, Mode, Status},
-        guard::{Guard, Review},
-        policy::{Policy, Risk, Rule, RuleKind, SessionExpiry, Snapshot, Store, Strategy},
+        channel::Status,
+        policy::{Policy, Risk, Rule, RuleKind, Snapshot, Store, Strategy},
     },
 };
 
@@ -26,10 +24,10 @@ use super::{Desktop, SecurityRule, SecurityState};
 
 const EVENT_KINDS: [(Kind, &str); 15] = [
     (Kind::PolicySaved, "政策已儲存"),
-    (Kind::AuthorizationGranted, "主機授權"),
-    (Kind::AuthorizationRevoked, "撤銷授權"),
-    (Kind::AuthorizationExpired, "授權到期"),
-    (Kind::ChannelFailed, "安全狀態異常"),
+    (Kind::AuthorizationGranted, "限時授權（舊版）"),
+    (Kind::AuthorizationRevoked, "撤銷授權（舊版）"),
+    (Kind::AuthorizationExpired, "授權到期（舊版）"),
+    (Kind::ChannelFailed, "本機通訊中斷"),
     (Kind::ChannelRecovered, "通訊已恢復"),
     (Kind::ResponseMasked, "回應已遮罩"),
     (Kind::ResponseBlocked, "回應已阻擋"),
@@ -50,7 +48,7 @@ struct Editor {
     store: Store,
     audit: Audit,
     authority: Shared,
-    revision: Option<String>,
+    saved: Option<Snapshot>,
     rules: Rc<VecModel<SecurityRule>>,
     events: Vec<Row>,
     event_revision: Option<String>,
@@ -96,41 +94,29 @@ fn label(row: &Row) -> SharedString {
 }
 
 impl Editor {
-    fn hydrate(&self, ui: &Desktop, policy: &Policy) {
-        let state = ui.global::<SecurityState>();
-        state.set_enabled(policy.enabled);
-        state.set_host(policy.host_authorization);
-        state.set_detector(policy.detector_enabled);
-        state.set_guard(policy.response_guard);
-        state.set_strategy(i32::from(policy.strategy == Strategy::Block));
-        state.set_expiry(i32::from(policy.session_expiry == SessionExpiry::Finish));
-        state.set_maximum(policy.max_lease_minutes.to_string().into());
-        state.set_preview("".into());
-        self.rules.set_vec(rules_model(&policy.rules));
-    }
-
     fn stored(&mut self, ui: &Desktop, snapshot: Snapshot) {
         let state = ui.global::<SecurityState>();
-        state.set_saved_state(
-            if snapshot.revision.is_empty() {
-                "預設關閉 · 尚未儲存"
-            } else if snapshot.policy.enabled {
-                "已儲存 · 安全政策啟用"
-            } else {
-                "已儲存 · 安全政策停用"
-            }
-            .into(),
-        );
-        self.revision = Some(snapshot.revision);
-        self.hydrate(ui, &snapshot.policy);
+        let policy = &snapshot.policy;
+        state.set_protection_enabled(policy.enabled && policy.response_guard);
+        state.set_response_mode(i32::from(policy.strategy == Strategy::Block));
+        self.rules.set_vec(rules_model(&policy.rules));
+        self.saved = Some(snapshot);
+        state.set_dirty(false);
+        state.set_needs_reload(false);
         state.set_ready(true);
     }
 
-    fn reload(&mut self, ui: &Desktop) -> Result<()> {
-        self.revision = None;
+    fn unverified(&mut self, ui: &Desktop) {
+        self.saved = None;
         let state = ui.global::<SecurityState>();
         state.set_ready(false);
-        state.set_saved_state("政策或安全事件尚未驗證".into());
+        state.set_dirty(false);
+        state.set_needs_reload(true);
+        state.set_protection_enabled(false);
+    }
+
+    fn reload(&mut self, ui: &Desktop) -> Result<()> {
+        self.unverified(ui);
         let snapshot = self.store.load()?;
         self.read_events(ui)?;
         self.stored(ui, snapshot);
@@ -139,25 +125,17 @@ impl Editor {
 
     fn draft(&self, ui: &Desktop) -> Result<Policy> {
         let state = ui.global::<SecurityState>();
-        let mut policy = Policy::default();
-        policy.enabled = state.get_enabled();
-        policy.host_authorization = state.get_host();
-        policy.detector_enabled = state.get_detector();
-        policy.response_guard = state.get_guard();
-        policy.strategy = if state.get_strategy() == 1 {
+        let mut policy = self
+            .saved
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("請先重新載入設定。"))?
+            .policy
+            .clone();
+        policy.strategy = if state.get_response_mode() == 1 {
             Strategy::Block
         } else {
             Strategy::Mask
         };
-        policy.session_expiry = if state.get_expiry() == 1 {
-            SessionExpiry::Finish
-        } else {
-            SessionExpiry::Terminate
-        };
-        policy.max_lease_minutes = state
-            .get_maximum()
-            .parse()
-            .map_err(|_| anyhow::anyhow!("SECURITY_POLICY_DURATION：授權上限為 1 至 60 分鐘。"))?;
         policy.rules = self
             .rules
             .iter()
@@ -177,6 +155,18 @@ impl Editor {
         Ok(policy)
     }
 
+    fn changed(&self, ui: &Desktop) {
+        let state = ui.global::<SecurityState>();
+        state.set_dirty(
+            self.saved
+                .as_ref()
+                .is_some_and(|saved| self.draft(ui).map_or(true, |draft| draft != saved.policy)),
+        );
+        if !state.get_needs_reload() {
+            feedback(ui, "");
+        }
+    }
+
     fn read_events(&mut self, ui: &Desktop) -> Result<()> {
         let state = ui.global::<SecurityState>();
         self.event_revision = None;
@@ -187,22 +177,8 @@ impl Editor {
         state.set_has_previous(false);
         state.set_has_next(false);
         state.set_event_status("安全事件尚未驗證。".into());
-        state.set_recent("安全事件尚未驗證。".into());
         self.events = self.audit.load()?;
         self.event_revision = Some(self.events.last().map_or(ZERO, |row| &row.hash).into());
-        let recent = self
-            .events
-            .iter()
-            .rev()
-            .take(5)
-            .map(|row| label(row).to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
-        state.set_recent(if recent.is_empty() {
-            "目前沒有安全事件".into()
-        } else {
-            recent.into()
-        });
         let filtered: Vec<_> = self
             .events
             .iter()
@@ -232,37 +208,26 @@ impl Editor {
         Ok(())
     }
 
-    fn test_sample(&mut self, ui: &Desktop, sample: i32) -> Result<()> {
-        let policy = self.draft(ui)?;
-        let input = match sample {
-            0 => {
-                json!({"text":"password=synthetic_password_123\nBearer synthetic_token_123456\nsk-synthetic_1234567890\nexample@example.invalid","nested":{"password":"synthetic_only"}})
+    fn persist(&mut self, ui: &Desktop, policy: Policy) -> Result<Snapshot> {
+        let view = ui.global::<SecurityState>();
+        ensure!(!view.get_needs_reload(), "請先重新載入設定。");
+        let saved = self
+            .saved
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("請先重新載入設定。"))?;
+        let outcome = self
+            .authority
+            .lock()
+            .map_err(|_| anyhow::anyhow!("SECURITY_UNCONFIRMED"))?
+            .save(policy, &saved.revision);
+        if outcome.is_err() {
+            match self.store.load() {
+                Ok(current) => view.set_needs_reload(current.revision != saved.revision),
+                Err(_) => self.unverified(ui),
             }
-            1 => json!({"type":"image","data":"c3ludGhldGlj"}),
-            2 => json!({"text":"一般文字 · 合成檔案列表"}),
-            _ => anyhow::bail!("SECURITY_SYNTHETIC_SAMPLE"),
-        };
-        let preview = if !policy.enabled || !policy.response_guard {
-            json!({"action":"disabled", "payload":input, "checked":false})
-        } else {
-            match Guard::new(&policy)?.inspect(input) {
-                Review::Passed(payload) => {
-                    json!({"action":"passed", "payload":payload, "checked":true})
-                }
-                Review::Masked { payload, findings } => {
-                    json!({"action":"masked", "payload":payload, "findings":findings, "checked":true})
-                }
-                Review::Blocked { findings, checked } => {
-                    json!({"action":"blocked", "findings":findings, "checked":checked})
-                }
-            }
-        };
-        self.audit
-            .append(Event::new(Kind::SyntheticTest, Risk::Low, 1)?)?;
-        self.read_events(ui)?;
-        ui.global::<SecurityState>()
-            .set_preview(serde_json::to_string_pretty(&preview)?.into());
-        Ok(())
+        }
+        reflect(ui, &self.authority);
+        outcome
     }
 }
 
@@ -273,7 +238,7 @@ pub(super) fn bind(ui: &Desktop, directory: PathBuf) -> Shared {
         store: Store(directory.clone()),
         audit: Audit(directory),
         authority: authority.clone(),
-        revision: None,
+        saved: None,
         rules: rules.clone(),
         events: Vec::new(),
         event_revision: None,
@@ -294,13 +259,6 @@ pub(super) fn bind(ui: &Desktop, directory: PathBuf) -> Shared {
         feedback(ui, error);
     }
     reflect(ui, &authority);
-    let weak = ui.as_weak();
-    state.on_changed(move || {
-        if let Some(ui) = weak.upgrade() {
-            feedback(&ui, "草稿尚未儲存。");
-        }
-    });
-
     macro_rules! action {
         ($callback:ident, |$editor:ident, $ui:ident $(,$param:ident)*| $body:block) => {{
             let weak = ui.as_weak();
@@ -314,74 +272,29 @@ pub(super) fn bind(ui: &Desktop, directory: PathBuf) -> Shared {
             });
         }};
     }
+    action!(on_changed, |editor, ui| {
+        editor.changed(&ui);
+        Ok(())
+    });
     action!(on_save, |editor, ui| {
-        let revision = editor
-            .revision
-            .as_deref()
-            .ok_or_else(|| anyhow::anyhow!("請先驗證現行政策。"))?;
         let draft = editor.draft(&ui)?;
-        let outcome = editor
-            .authority
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SECURITY_UNCONFIRMED"))?
-            .save(draft, revision);
-        if outcome.is_err() && editor.store.load().is_err() {
-            editor.revision = None;
-            ui.global::<SecurityState>().set_ready(false);
-            ui.global::<SecurityState>()
-                .set_saved_state("政策或安全事件尚未驗證".into());
+        if editor
+            .saved
+            .as_ref()
+            .is_some_and(|saved| draft == saved.policy)
+        {
+            return Ok(());
         }
-        let snapshot = outcome?;
+        let snapshot = editor.persist(&ui, draft)?;
         editor.stored(&ui, snapshot);
         editor.read_events(&ui)?;
-        reflect(&ui, &editor.authority);
-        feedback(&ui, "安全政策已儲存。");
+        feedback(&ui, "變更已儲存。");
         Ok(())
     });
     action!(on_reload, |editor, ui| {
         editor.reload(&ui)?;
         feedback(&ui, "已載入儲存設定。");
         Ok(())
-    });
-    action!(on_grant, |editor, ui, minutes| {
-        let minutes = minutes
-            .trim()
-            .parse::<u8>()
-            .map_err(|_| anyhow::anyhow!("HOST_AUTH_DURATION：授權上限為 1 至 60 分鐘。"))?;
-        ensure!(
-            (1..=60).contains(&minutes),
-            "HOST_AUTH_DURATION：授權上限為 1 至 60 分鐘。"
-        );
-        let target = editor
-            .authority
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SECURITY_UNCONFIRMED"))?
-            .grant_target()?;
-        let confirmed = rfd::MessageDialog::new()
-            .set_title("本機主機授權")
-            .set_description(format!("授權目前的主機控制連線執行受信任命令 {minutes} 分鐘？主機命令使用目前 Windows 帳戶權限。"))
-            .set_level(rfd::MessageLevel::Warning)
-            .set_buttons(rfd::MessageButtons::YesNo)
-            .show() == rfd::MessageDialogResult::Yes;
-        if confirmed {
-            editor
-                .authority
-                .lock()
-                .map_err(|_| anyhow::anyhow!("SECURITY_UNCONFIRMED"))?
-                .grant(minutes, target)?;
-            reflect(&ui, &editor.authority);
-            editor.read_events(&ui)?;
-        }
-        Ok(())
-    });
-    action!(on_revoke, |editor, ui| {
-        editor
-            .authority
-            .lock()
-            .map_err(|_| anyhow::anyhow!("SECURITY_UNCONFIRMED"))?
-            .revoke()?;
-        reflect(&ui, &editor.authority);
-        editor.read_events(&ui)
     });
     action!(on_recover, |editor, ui| {
         editor
@@ -394,10 +307,28 @@ pub(super) fn bind(ui: &Desktop, directory: PathBuf) -> Shared {
         feedback(&ui, "已發佈復原狀態，等待執行層確認。");
         Ok(())
     });
-    action!(on_defaults, |editor, ui| {
-        editor.hydrate(&ui, &Policy::default());
-        feedback(&ui, "預設草稿尚未儲存。");
-        Ok(())
+    action!(on_toggle_protection, |editor, ui, enabled| {
+        let view = ui.global::<SecurityState>();
+        let mut policy = editor
+            .saved
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("請先重新載入設定。"))?
+            .policy
+            .clone();
+        let previous = policy.enabled && policy.response_guard;
+        view.set_protection_enabled(previous);
+        if previous == enabled {
+            return Ok(());
+        }
+        policy.enabled = enabled;
+        if enabled {
+            policy.detector_enabled = true;
+            policy.response_guard = true;
+        }
+        editor.saved = Some(editor.persist(&ui, policy)?);
+        view.set_protection_enabled(enabled);
+        editor.changed(&ui);
+        editor.read_events(&ui)
     });
     action!(on_edit_rule, |editor, ui, index, field, value| {
         if let Some(mut rule) = editor.rules.row_data(index as usize) {
@@ -410,7 +341,7 @@ pub(super) fn bind(ui: &Desktop, directory: PathBuf) -> Shared {
                 _ => return Ok(()),
             }
             editor.rules.set_row_data(index as usize, rule);
-            feedback(&ui, "草稿尚未儲存。");
+            editor.changed(&ui);
         }
         Ok(())
     });
@@ -424,19 +355,19 @@ pub(super) fn bind(ui: &Desktop, directory: PathBuf) -> Shared {
             enabled: true,
             ..Default::default()
         });
-        feedback(&ui, "草稿尚未儲存。");
+        editor.changed(&ui);
         Ok(())
     });
     action!(on_remove_rule, |editor, ui, index| {
-        if editor.rules.row_count() > 1 && (index as usize) < editor.rules.row_count() {
+        if editor.rules.row_count() > 1
+            && editor
+                .rules
+                .row_data(index as usize)
+                .is_some_and(|rule| rule.kind == 1)
+        {
             editor.rules.remove(index as usize);
-            feedback(&ui, "草稿尚未儲存。");
+            editor.changed(&ui);
         }
-        Ok(())
-    });
-    action!(on_test_sample, |editor, ui, sample| {
-        editor.test_sample(&ui, sample)?;
-        feedback(&ui, "合成測試完成。");
         Ok(())
     });
     action!(on_filter_events, |editor, ui, kind, risk| {
@@ -506,62 +437,15 @@ pub(super) fn reflect(ui: &Desktop, authority: &Shared) {
     let state = ui.global::<SecurityState>();
     state.set_effective(
         match view.effective {
-            Effective::NoClient => "尚無受管理連線",
-            Effective::Waiting => "等待執行層確認",
-            Effective::Confirmed => "執行層已確認套用政策",
-            Effective::Fault => "安全通訊異常，授權已撤銷",
+            Effective::NoClient => "等待 MCP 連線",
+            Effective::Waiting if view.reports.iter().any(|r| r.status == Status::Attaching) => {
+                "等待連線確認"
+            }
+            Effective::Waiting => "等待政策確認",
+            Effective::Confirmed => "MCP 已連線",
+            Effective::Fault => "本機安全通訊異常",
         }
         .into(),
     );
-    state.set_can_grant(view.can_grant);
     state.set_can_recover(view.can_recover);
-    let remaining = view.lease.remaining();
-    state.set_can_revoke(remaining != 0);
-    state.set_lease_status(if remaining == 0 {
-        if view
-            .reports
-            .iter()
-            .any(|report| report.host_authorized && report.generation < view.lease.generation)
-        {
-            "已發佈撤銷，等待執行層確認".into()
-        } else {
-            "未授權".into()
-        }
-    } else if view.effective == Effective::Confirmed
-        && view.reports.iter().any(|report| report.host_authorized)
-    {
-        format!("授權已確認，剩餘 {remaining} 秒").into()
-    } else {
-        format!("等待授權確認，剩餘 {remaining} 秒").into()
-    });
-    let details = view
-        .reports
-        .iter()
-        .map(|report| {
-            let mode = match report.mode {
-                Mode::ReadOnly => "唯讀",
-                Mode::DeveloperControl => "開發控制",
-                Mode::HostControl => "主機控制",
-            };
-            let status = if report.status != Status::Closed
-                && !channel::fresh(report.heartbeat_ms, channel::FRESH_MS)
-            {
-                "逾時"
-            } else {
-                match report.status {
-                    Status::Attaching => "連線中",
-                    Status::Ready => "就緒",
-                    Status::Fault => "異常",
-                    Status::Closed => "已關閉",
-                }
-            };
-            let stats = report.counters;
-            format!(
-                "{mode} · {status} · 放行 {} · 遮罩 {} · 阻擋 {} · 事件缺口 {}",
-                stats.passed, stats.masked, stats.blocked, report.lost_events
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    state.set_runtime_details(details.into());
 }

@@ -18,6 +18,75 @@ const MAX_DEPTH: usize = 32;
 
 static PRIVATE_END: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"-----END (?:[A-Z0-9 ]{0,30})PRIVATE KEY-----").unwrap());
+static PRIVATE_BEGIN: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(builtin("private_key")).unwrap());
+static PASSWORD: LazyLock<Regex> = LazyLock::new(|| Regex::new(builtin("password")).unwrap());
+
+pub fn password_field(key: &str, value: &Value) -> bool {
+    let long_enough = match value {
+        Value::String(text) => text.chars().nth(2).is_some(),
+        Value::Number(number) => number.to_string().len() >= 3,
+        _ => false,
+    };
+    // Field values are already parsed. Match the field name without interpreting its value as syntax.
+    long_enough
+        && PASSWORD
+            .find_iter(&format!("{key}=xxx"))
+            .any(|m| m.start() < key.len() && m.end() == key.len() + 4)
+}
+
+pub fn pem_sections(source: &str) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+    let mut offset = 0;
+    std::iter::from_fn(move || {
+        let begin = PRIVATE_BEGIN.find_at(source, offset)?;
+        offset = PRIVATE_END
+            .find_at(source, begin.end())
+            .map_or(source.len(), |end| end.end());
+        Some(begin.start()..offset)
+    })
+}
+
+// Fragments are visited in source order. An unfinished block extends to EOF.
+pub fn mask_fragment<'a>(
+    fragment: &'a str,
+    offset: usize,
+    sections: &mut std::iter::Peekable<impl Iterator<Item = std::ops::Range<usize>>>,
+) -> std::borrow::Cow<'a, str> {
+    let mut result = String::new();
+    let mut copied = 0;
+    while let Some(section) = sections.peek() {
+        if section.end <= offset {
+            sections.next();
+            continue;
+        }
+        if section.start >= offset + fragment.len() || fragment.is_empty() {
+            break;
+        }
+        let start = section.start.saturating_sub(offset);
+        let end = (section.end - offset).min(fragment.len());
+        result.push_str(&fragment[copied..start]);
+        result.extend(std::iter::repeat_n(
+            '█',
+            fragment[start..end].chars().count(),
+        ));
+        copied = end;
+        if end == fragment.len() {
+            break;
+        }
+        sections.next();
+    }
+    if copied == 0 {
+        return fragment.into();
+    }
+    result.push_str(&fragment[copied..]);
+    result.into()
+}
+
+#[derive(Default, Clone, Copy, serde::Deserialize, Serialize)]
+pub struct SourceRules {
+    pub private_key: bool,
+    pub password: bool,
+}
 
 fn builtin(name: &str) -> &str {
     match name {
@@ -96,7 +165,19 @@ impl Guard {
         })
     }
 
+    pub fn source_rules(&self) -> SourceRules {
+        SourceRules {
+            private_key: self.rules.iter().any(|r| r.private_key),
+            password: self.rules.iter().any(|r| r.password),
+        }
+    }
+
+    #[cfg(test)]
     pub fn inspect(&self, payload: Value) -> Review {
+        self.inspect_source(payload, SourceRules::default())
+    }
+
+    pub fn inspect_source(&self, payload: Value, matched: SourceRules) -> Review {
         let mut scan = Scan {
             guard: self,
             findings: Vec::new(),
@@ -104,6 +185,11 @@ impl Guard {
             nodes: 0,
             matches: 0,
         };
+        for rule in &self.rules {
+            if (matched.private_key && rule.private_key) || (matched.password && rule.password) {
+                scan.record(rule, 1);
+            }
+        }
         match scan.visit(payload, 0) {
             Err(_) => Review::Blocked {
                 findings: Vec::new(),
@@ -209,21 +295,11 @@ impl Scan<'_> {
             text.chars().count() <= MAX_CHARS.saturating_sub(self.chars),
             "SECURITY_SCAN_LIMIT"
         );
-        let mut found = false;
-        if self.guard.rules.iter().any(|rule| rule.password) {
-            let pair = format!("{key}={text}");
+        let found = self.guard.rules.iter().any(|rule| rule.password) && password_field(key, value);
+        if found {
             for rule in self.guard.rules.iter().filter(|rule| rule.password) {
-                let mut count = 0;
-                for _ in rule
-                    .regex
-                    .find_iter(&pair)
-                    .filter(|matched| matched.start() < key.len() && matched.end() > key.len() + 1)
-                {
-                    self.one_match()?;
-                    count += 1;
-                }
-                self.record(rule, count);
-                found |= count != 0;
+                self.one_match()?;
+                self.record(rule, 1);
             }
         }
         if found {

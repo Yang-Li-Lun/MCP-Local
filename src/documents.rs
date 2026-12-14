@@ -37,6 +37,8 @@ pub fn sqlite_available() -> bool {
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Options {
+    #[serde(default)]
+    pub source_rules: crate::security::guard::SourceRules,
     pub start: usize,
     pub limit: usize,
     pub format_hint: Option<String>,
@@ -45,6 +47,8 @@ pub struct Options {
 }
 
 struct Page {
+    source_rules: crate::security::guard::SourceRules,
+    masked: crate::security::guard::SourceRules,
     start: usize,
     limit: usize,
     rows: Vec<Value>,
@@ -57,6 +61,8 @@ struct Page {
 impl Page {
     fn new(start: usize, limit: usize) -> Self {
         Self {
+            source_rules: Default::default(),
+            masked: Default::default(),
             start,
             limit,
             rows: Vec::new(),
@@ -68,6 +74,51 @@ impl Page {
     }
 
     fn add(&mut self, location: Value, text: &str) -> Result<()> {
+        self.add_field(location, text, false, &[])
+    }
+
+    fn add_columns<'a>(
+        &mut self,
+        location: Value,
+        columns: impl Iterator<Item = &'a str>,
+        mut values: Vec<Value>,
+    ) -> Result<()> {
+        if !self.source_rules.password {
+            return self.add(location, &spaced_json(&values)?);
+        }
+        let mut row = String::from("[");
+        let mut masked = Vec::new();
+        for (key, value) in columns.zip(&mut values) {
+            if row.len() > 1 {
+                row.push_str(", ");
+            }
+            let start = row.len();
+            let redacted = self.mask_named(key, value);
+            row.push_str(&spaced_json(value)?);
+            if redacted {
+                masked.push(start..row.len());
+            }
+        }
+        row.push(']');
+        self.add_field(location, &row, false, &masked)
+    }
+
+    fn mask_named(&self, key: &str, value: &mut Value) -> bool {
+        if self.source_rules.password && crate::security::guard::password_field(key, value) {
+            *value = "[已遮罩]".into();
+            return true;
+        }
+        false
+    }
+
+    fn add_field(
+        &mut self,
+        location: Value,
+        text: &str,
+        sensitive: bool,
+        masked_fields: &[std::ops::Range<usize>],
+    ) -> Result<()> {
+        let mut sections = crate::security::guard::pem_sections(text).peekable();
         let mut remaining = text;
         let mut offset = 0;
         loop {
@@ -83,7 +134,19 @@ impl Page {
                 if self.rows.len() >= self.limit {
                     self.more = Some(self.count);
                 } else {
-                    let row = json!({"index": self.count, "location": location, "char_offset": offset, "text": &remaining[..end]});
+                    let fragment = &remaining[..end];
+                    let projected = if !sensitive && self.source_rules.private_key {
+                        crate::security::guard::mask_fragment(
+                            fragment,
+                            text.len() - remaining.len(),
+                            &mut sections,
+                        )
+                    } else {
+                        std::borrow::Cow::Borrowed(fragment)
+                    };
+                    let masked_key = matches!(projected, std::borrow::Cow::Owned(_));
+                    let fragment = if sensitive { "[已遮罩]" } else { &projected };
+                    let row = json!({"index": self.count, "location": location, "char_offset": offset, "text": fragment});
                     let bytes = spaced_json(&row)?.len();
                     ensure!(
                         bytes <= MAX_PAGE,
@@ -94,6 +157,12 @@ impl Page {
                         self.more = Some(self.count);
                     } else {
                         self.rows.push(row);
+                        let start = text.len() - remaining.len();
+                        self.masked.password |= sensitive
+                            || masked_fields
+                                .iter()
+                                .any(|r| r.start < start + end && r.end > start);
+                        self.masked.private_key |= masked_key;
                         self.used += bytes;
                     }
                 }
@@ -109,12 +178,16 @@ impl Page {
     }
 
     fn result(self, format: &str) -> Value {
-        json!({
+        let mut result = json!({
             "format": format, "unit": "text segment (zero-based index)",
             "units": self.rows, "returned_count": self.rows.len(), "next_start": self.more,
             "has_more": self.more.is_some(), "total_units": self.more.is_none().then_some(self.count),
             "response_limited": self.limit_hit
-        })
+        });
+        if self.masked.password || self.masked.private_key {
+            result["masked_source_rules"] = json!(self.masked);
+        }
+        result
     }
 }
 
@@ -217,8 +290,8 @@ fn leaves_with_dates(
     dates: &HashSet<String>,
 ) -> Result<()> {
     let mut nodes = 0;
-    let mut pending = vec![(String::new(), value, 0)];
-    while let Some((pointer, value, depth)) = pending.pop() {
+    let mut pending = vec![(String::new(), value, 0, None)];
+    while let Some((pointer, value, depth, field)) = pending.pop() {
         nodes += 1;
         ensure!(
             nodes <= MAX_UNITS && depth <= 64 && pointer.chars().count() <= 4096,
@@ -231,8 +304,12 @@ fn leaves_with_dates(
                     "{STRUCTURE}"
                 );
                 pending.extend(object.iter().rev().map(|(key, value)| {
-                    let key = pointer_key(key);
-                    (format!("{pointer}/{key}"), value, depth + 1)
+                    (
+                        format!("{pointer}/{}", pointer_key(key)),
+                        value,
+                        depth + 1,
+                        Some(key.as_str()),
+                    )
                 }));
             }
             Value::Array(items) if !items.is_empty() => {
@@ -241,11 +318,9 @@ fn leaves_with_dates(
                     "{STRUCTURE}"
                 );
                 pending.extend(
-                    items
-                        .iter()
-                        .enumerate()
-                        .rev()
-                        .map(|(index, value)| (format!("{pointer}/{index}"), value, depth + 1)),
+                    items.iter().enumerate().rev().map(|(index, value)| {
+                        (format!("{pointer}/{index}"), value, depth + 1, None)
+                    }),
                 );
             }
             _ => {
@@ -270,7 +345,14 @@ fn leaves_with_dates(
                 let mut location = base.clone();
                 location.insert("pointer".into(), json!(pointer));
                 location.insert("value_type".into(), json!(kind));
-                page.add(Value::Object(location), &serde_json::to_string(value)?)?;
+                let sensitive = page.source_rules.password
+                    && field.is_some_and(|key| crate::security::guard::password_field(key, value));
+                page.add_field(
+                    Value::Object(location),
+                    &serde_json::to_string(value)?,
+                    sensitive,
+                    &[],
+                )?;
             }
         }
     }
@@ -399,6 +481,7 @@ fn xml_units(node: Node<'_, '_>, page: &mut Page) -> Result<()> {
             path.chars().count() <= 4096 && page.count < MAX_UNITS,
             "{STRUCTURE}"
         );
+        let mut masked_fields = false;
         let attributes: Map<String, Value> = node
             .attributes()
             .map(|attr| {
@@ -406,19 +489,32 @@ fn xml_units(node: Node<'_, '_>, page: &mut Page) -> Result<()> {
                     || attr.name().to_owned(),
                     |ns| format!("{{{ns}}}{}", attr.name()),
                 );
-                (name, json!(attr.value()))
+                let mut value = json!(attr.value());
+                masked_fields |= page.mask_named(attr.name(), &mut value);
+                (name, value)
             })
             .collect();
-        let text = xml_text(node.children());
+        let mut text = json!(xml_text(node.children()));
+        masked_fields |= page.mask_named(node.tag_name().name(), &mut text);
         let tail = xml_text(std::iter::successors(node.next_sibling(), |sibling| {
             sibling.next_sibling()
         }));
-        page.add(
-            json!({"element": path}),
-            &spaced_json(&json!({
-                "tag": name, "attributes": attributes, "text": text, "tail": tail,
-            }))?,
-        )?;
+        let mut tail = json!(tail);
+        if let Some(parent) = node.parent_element() {
+            masked_fields |= page.mask_named(parent.tag_name().name(), &mut tail);
+        }
+        let rendered = spaced_json(&json!({
+            "tag": name, "attributes": attributes, "text": text, "tail": tail,
+        }))?;
+        let ranges = if masked_fields {
+            rendered
+                .match_indices("[已遮罩]")
+                .map(|(start, token)| start..start + token.len())
+                .collect()
+        } else {
+            Vec::new()
+        };
+        page.add_field(json!({"element": path}), &rendered, false, &ranges)?;
         let children: Vec<_> = node
             .children()
             .filter(Node::is_element)
@@ -932,6 +1028,7 @@ pub fn identify(data: &[u8], names: Vec<String>) -> Result<Value> {
         read(
             data,
             Options {
+                source_rules: Default::default(),
                 start: 0,
                 limit: 1,
                 format_hint: Some(format.into()),
@@ -956,6 +1053,7 @@ pub fn read(data: &[u8], options: Options) -> Result<Value> {
         "DOCUMENT_FORMAT：table 僅適用 SQLite。"
     );
     let mut page = Page::new(options.start, options.limit);
+    page.source_rules = options.source_rules;
     if format == "SQLITE" && options.format_hint.is_none() {
         let columns = sqlite::read(data, options.table.as_deref(), &mut page)?;
         let mut output = page.result(format);
@@ -1026,9 +1124,10 @@ pub fn read(data: &[u8], options: Options) -> Result<Value> {
             while let Some((row, line)) = rows.next_row()? {
                 ensure!(row.len() == header.len(), "DOCUMENT_ROWS：欄數不一致。");
                 index += 1;
-                page.add(
+                page.add_columns(
                     json!({"row": index, "line_start": previous + 1, "line_end": line}),
-                    &spaced_json(&row)?,
+                    header.iter().map(String::as_str),
+                    row.into_iter().map(Value::String).collect(),
                 )?;
                 previous = line;
             }

@@ -69,11 +69,6 @@ impl Drop for Console {
     }
 }
 
-fn local_console() -> bool {
-    let mut mode = 0;
-    unsafe { GetConsoleMode(GetStdHandle(-10i32 as u32), &mut mode) != 0 }
-}
-
 fn read_key() -> Result<zeroize::Zeroizing<String>> {
     let handle = unsafe { GetStdHandle(-10i32 as u32) };
     let mut original = 0;
@@ -194,7 +189,7 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
     let authority = Arc::new(Mutex::new(Authority::new(store.path)));
     let monitor = crate::monitor::Bus::create()?;
     let connection = Connection::start(config, monitor.name().into(), authority.clone())?;
-    println!("輸入 stop 停止；本機主機授權使用 authorize <分鐘>，revoke 撤銷。Ctrl+C 會清理連線。");
+    println!("輸入 stop 或按 Ctrl+C 停止並清理連線。");
     let (send, input) = mpsc::sync_channel(8);
     thread::spawn(move || {
         // Bound each input before decoding; never retain arbitrarily large stdin.
@@ -238,29 +233,6 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
             let line = line.trim();
             if line == "stop" {
                 connection.stop();
-            } else if line == "revoke" {
-                authority
-                    .lock()
-                    .map_err(|_| anyhow::anyhow!("SECURITY_UNCONFIRMED"))?
-                    .revoke()?;
-                println!("已撤銷主機授權。");
-            } else if let Some(minutes) = line.strip_prefix("authorize ") {
-                let result = (|| -> Result<()> {
-                    ensure!(
-                        local_console(),
-                        "HOST_AUTH_REQUIRED：必須從本機互動式主控台確認。"
-                    );
-                    let minutes: u8 = minutes.parse().context("請輸入有效的授權分鐘數。")?;
-                    let mut owner = authority
-                        .lock()
-                        .map_err(|_| anyhow::anyhow!("SECURITY_UNCONFIRMED"))?;
-                    let target = owner.grant_target()?;
-                    owner.grant(minutes, target)
-                })();
-                match result {
-                    Ok(()) => println!("已授予限時主機權限。"),
-                    Err(error) => eprintln!("{error}"),
-                }
             }
         }
         match connection.events.recv_timeout(Duration::from_millis(100)) {

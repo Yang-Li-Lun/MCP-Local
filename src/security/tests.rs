@@ -25,6 +25,21 @@ fn enabled() -> Policy {
 }
 
 #[test]
+fn source_pages_use_the_policy_revision_that_prepared_them() {
+    let fixture = tempfile::tempdir().unwrap();
+    let path = fixture.path().to_owned();
+    let mut runtime = Runtime::open(path.clone()).unwrap();
+    let (revision, _) = runtime.source_rules().unwrap();
+    Store(path).save(enabled(), &revision).unwrap();
+    assert!(matches!(
+        runtime.protect_response(None, Some(&(revision, Default::default())), || panic!(
+            "stale page"
+        )),
+        Output::Blocked(BlockReason::UnconfirmedChannel)
+    ));
+}
+
+#[test]
 fn staged_session_output_is_refused_after_the_signed_policy_changes() {
     for mode in [Mode::DeveloperControl, Mode::HostControl] {
         let temp = tempfile::tempdir().unwrap();
@@ -36,13 +51,13 @@ fn staged_session_output_is_refused_after_the_signed_policy_changes() {
         let staged = runtime.session_output("Bearer synthetic_token_123456", false);
         assert!(staged.text.is_none());
         assert!(matches!(
-            runtime.protect_response(Some(&staged.revision), || Ok(json!("safe"))),
+            runtime.protect_response(Some(&staged.revision), None, || Ok(json!("safe"))),
             Output::Unchanged
         ));
         authority.tick();
         authority.save(enabled(), &saved.revision).unwrap();
         assert!(matches!(
-            runtime.protect_response(Some(&staged.revision), || panic!(
+            runtime.protect_response(Some(&staged.revision), None, || panic!(
                 "stale page must not be serialized"
             )),
             Output::Blocked(BlockReason::UnconfirmedChannel)
@@ -55,22 +70,71 @@ fn staged_session_output_is_refused_after_the_signed_policy_changes() {
 }
 
 #[test]
-fn managed_policy_confirmations_events_and_local_host_lease_are_bound_to_one_connection() {
+fn expired_heartbeat_pauses_output_and_new_work_resumes_only_after_confirmation() {
+    let temp = tempfile::tempdir().unwrap();
+    let directory = temp.path().to_owned();
+    let mut authority = Authority::new(directory.clone());
+    let descriptor = authority.begin(Mode::HostControl).unwrap();
+    let mut runtime = Runtime::attach(directory.clone(), &descriptor, Mode::HostControl).unwrap();
+    let permit = runtime.prepare_host_action().unwrap();
+    let session = runtime.begin_host_session(permit).unwrap();
+    let queued = runtime.prepare_host_action().unwrap();
+    authority.tick();
+    std::thread::sleep(std::time::Duration::from_millis(
+        super::channel::FRESH_MS + 50,
+    ));
+    runtime.heartbeat();
+    assert!(session.cancellation().is_cancelled());
+    assert!(matches!(
+        runtime.protect(|| panic!("expired heartbeat")),
+        Output::Blocked(BlockReason::UnconfirmedChannel)
+    ));
+    assert!(!runtime.fault);
+    authority.tick();
+    assert_eq!(authority.view().effective, Effective::Waiting);
+    runtime.heartbeat();
+    assert!(runtime.check_host_action(&queued).is_err());
+    assert!(runtime.prepare_host_action().is_ok());
+    assert!(matches!(
+        runtime.protect(|| panic!("disabled protection")),
+        Output::Unchanged
+    ));
+    authority.tick();
+    assert_eq!(authority.view().effective, Effective::Confirmed);
+    let events = Audit(directory).load().unwrap();
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.kind == Kind::ChannelFailed)
+            .count(),
+        1
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|row| row.event.kind == Kind::ChannelRecovered)
+            .count(),
+        1
+    );
+    assert!(
+        !events
+            .iter()
+            .any(|row| row.event.kind == Kind::ResponseBlocked)
+    );
+}
+
+#[test]
+fn managed_policy_confirmations_and_events_are_bound_to_one_connection() {
     let temp = tempfile::tempdir().unwrap();
     let directory = temp.path().to_owned();
     let mut authority = Authority::new(directory.clone());
     let saved = authority.save(enabled(), "").unwrap();
     let descriptor = authority.begin(Mode::HostControl).unwrap();
-    assert!(authority.grant_target().is_err());
     let mut runtime = Runtime::attach(directory.clone(), &descriptor, Mode::HostControl).unwrap();
     authority.tick();
     assert_eq!(authority.view().effective, Effective::Confirmed);
-    let target = authority.grant_target().unwrap();
-    authority.grant(1, target).unwrap();
     runtime.heartbeat();
     authority.tick();
-    assert!(authority.view().reports[0].host_authorized);
-    assert!((1..=60).contains(&authority.view().lease.remaining()));
 
     assert!(matches!(
         runtime.protect(|| Ok(json!({"x":"Bearer synthetic_token_secret123"}))),
@@ -86,15 +150,11 @@ fn managed_policy_confirmations_events_and_local_host_lease_are_bound_to_one_con
     );
     runtime.heartbeat();
     assert!(runtime.managed.as_ref().unwrap().pending.is_empty());
-    let stale_confirm = authority.grant_target().unwrap();
     let mut next = saved.policy;
     next.strategy = Strategy::Block;
     authority.save(next, &saved.revision).unwrap();
     runtime.heartbeat();
     authority.tick();
-    assert_eq!(authority.view().lease.remaining(), 0);
-    assert!(!authority.view().reports[0].host_authorized);
-    assert!(authority.grant(1, stale_confirm).is_err());
     assert!(matches!(
         runtime.protect(|| Ok(json!({"x":"Bearer synthetic_token_secret123"}))),
         Output::Blocked(BlockReason::SensitiveContent)
@@ -115,8 +175,6 @@ fn lost_events_require_recovery_and_recovery_rejects_external_policy_downgrade()
     let descriptor = authority.begin(Mode::HostControl).unwrap();
     let mut runtime = Runtime::attach(directory.clone(), &descriptor, Mode::HostControl).unwrap();
     authority.tick();
-    let target = authority.grant_target().unwrap();
-    authority.grant(1, target).unwrap();
     runtime.heartbeat();
     for _ in 0..super::channel::EVENTS {
         runtime.record(Kind::ResponseBlocked, &[]).unwrap();
@@ -126,7 +184,6 @@ fn lost_events_require_recovery_and_recovery_rejects_external_policy_downgrade()
     runtime.heartbeat();
     authority.tick();
     assert_eq!(authority.view().effective, Effective::Fault);
-    assert_eq!(authority.view().lease.remaining(), 0);
     assert!(
         Audit(directory.clone())
             .load()
@@ -150,8 +207,6 @@ fn lost_events_require_recovery_and_recovery_rejects_external_policy_downgrade()
     authority.tick();
     let restored = authority.view();
     assert_eq!(restored.effective, Effective::Confirmed);
-    assert_eq!(restored.lease.remaining(), 0);
-    assert!(!restored.reports[0].host_authorized);
 }
 
 #[test]
@@ -171,10 +226,7 @@ fn managed_stdio_fixture_peer() {
         .enable_all()
         .build()
         .unwrap()
-        .block_on(crate::server::stdio(
-            crate::server::Server::new(workspace),
-            runtime,
-        ))
+        .block_on(crate::server::stdio(workspace, runtime))
         .unwrap();
 }
 
@@ -597,6 +649,33 @@ async fn monitor_captures_the_protected_frame_that_reached_stdio() {
     let record = bus.poll(&mut cursor).1.pop().unwrap().2;
     assert_eq!(record.response, Some(wire));
     assert_eq!(record.status, crate::monitor::Status::Success);
+}
+
+#[tokio::test]
+async fn unconfirmed_initialize_and_tool_list_return_json_rpc_errors() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut runtime = Runtime::open(temp.path().to_owned()).unwrap();
+    runtime.fail();
+    let (client, server) = duplex(8192);
+    let (input, output) = split(server);
+    let mut transport = GuardedTransport::new(AsyncRwTransport::new(input, output), runtime);
+    let mut client = BufReader::new(client);
+    for result in [
+        json!({"protocolVersion":"2025-11-25","capabilities":{},"serverInfo":{"name":"fixture","version":"1"}}),
+        json!({"tools":[]}),
+    ] {
+        let message = json!({"jsonrpc":"2.0","id":"handshake","result":result});
+        transport
+            .send(serde_json::from_value(message).unwrap())
+            .await
+            .unwrap();
+        let mut line = String::new();
+        client.read_line(&mut line).await.unwrap();
+        let actual: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(actual["id"], "handshake");
+        assert_eq!(actual["error"]["message"], super::channel::UNAVAILABLE);
+        assert!(actual.get("result").is_none());
+    }
 }
 
 #[tokio::test]

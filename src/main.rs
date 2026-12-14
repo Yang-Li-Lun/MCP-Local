@@ -229,13 +229,13 @@ fn run() -> Result<()> {
         .enable_all()
         .build()?;
     if mode == Mode::ReadOnly {
-        let service = server::Server::new(server::Workspace::new(settings, workspace)?);
+        let service = server::Workspace::new(settings, workspace)?;
         return runtime.block_on(server::stdio(service, security));
     }
     if mode == Mode::HostControl {
         let security = std::sync::Arc::new(std::sync::Mutex::new(security));
         let service = server::Server::host(settings, workspace, security.clone())?;
-        return runtime.block_on(server::shared_stdio(service, security));
+        return runtime.block_on(server::shared_stdio(service));
     }
     security.require_mode(Mode::DeveloperControl)?;
     let mut guard = None;
@@ -255,7 +255,7 @@ fn run() -> Result<()> {
         drop(descriptor);
         let security = std::sync::Arc::new(std::sync::Mutex::new(security));
         let service = server::Server::developer(settings, workspace, sessions, security.clone())?;
-        server::shared_stdio(service, security).await
+        server::shared_stdio(service).await
     });
     if let Some(guard) = &mut guard {
         guard.close()?;

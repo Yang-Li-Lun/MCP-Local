@@ -6,22 +6,21 @@ use tokio_util::sync::CancellationToken;
 use super::{
     Runtime,
     audit::Kind,
-    channel::{Control, Identity, Mode},
-    policy::SessionExpiry,
+    channel::{Identity, Mode},
 };
 
-const REQUIRED: &str = "HOST_AUTH_REQUIRED：請由本機安全中心限時授權。";
-const CHANGED: &str = "HOST_AUTH_CHANGED：連線、政策或授權已變更。";
+const CHANGED: &str = "HOST_AUTH_CHANGED：連線或政策已變更。";
 
 #[derive(PartialEq, Eq)]
 struct Stamp {
     identity: Identity,
     revision: String,
-    generation: u64,
+    recovery: u64,
+    heartbeat_interruptions: u64,
 }
 
 /// Captured before a command is prepared or stdin is queued. Check it again at
-/// the point of use. Only the in-process caller holds this lease snapshot.
+/// the point of use. Only the in-process caller holds this connection snapshot.
 pub struct Permit(Stamp);
 
 pub struct SessionAuthority {
@@ -44,25 +43,15 @@ impl Sessions {
             grant,
             cancel: CancellationToken::new(),
         });
+        self.0.retain(|entry| entry.strong_count() != 0);
         self.0.push(Arc::downgrade(&session));
         session
     }
 
-    pub(super) fn enforce(&mut self, control: Option<&Control>) {
-        self.0.retain(|entry| {
-            let Some(session) = entry.upgrade() else {
-                return false;
-            };
-            let stop = control.is_none_or(|control| {
-                control.policy.session_expiry == SessionExpiry::Terminate
-                    && control.host_lease_required()
-                    && !control.host_authorized()
-            });
-            if stop {
-                session.cancel.cancel();
-            }
-            true
-        });
+    pub(super) fn cancel_all(&mut self) {
+        for session in self.0.drain(..).filter_map(|entry| entry.upgrade()) {
+            session.cancel.cancel();
+        }
     }
 }
 
@@ -70,11 +59,11 @@ impl Runtime {
     fn host_stamp(&mut self) -> Result<Stamp> {
         self.require_mode(Mode::HostControl)?;
         let managed = self.managed.as_ref().expect("verified managed mode");
-        ensure!(managed.control.host_authorized(), "{REQUIRED}");
         Ok(Stamp {
             identity: managed.client.identity,
             revision: managed.control.revision.clone(),
-            generation: managed.control.lease.generation,
+            recovery: managed.control.recovery,
+            heartbeat_interruptions: managed.heartbeat_interruptions,
         })
     }
 

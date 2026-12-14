@@ -373,10 +373,6 @@ fn run(
             }
             Ok(())
         })();
-        let revoked = security
-            .lock()
-            .map_err(|_| anyhow::anyhow!(SECURITY_UNCONFIRMED))
-            .and_then(|mut security| security.revoke());
         let job_result = job.terminate().context(CLEANUP_FAILED);
         let input_result = (|| {
             if job_result.is_ok()
@@ -397,7 +393,6 @@ fn run(
             return Err(error);
         }
         drop(mutex);
-        revoked?;
         result
     })();
     (close_security(security, result), cleanup_failed)

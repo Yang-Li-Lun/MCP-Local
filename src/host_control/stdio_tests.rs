@@ -24,7 +24,7 @@ impl Drop for Owned {
 
 #[test]
 #[ignore = "requires freshly built native app; signed local STDIO with synthetic roots and policy only"]
-fn native_host_stdio_enforces_authorization_environment_and_eof_cleanup() {
+fn native_host_stdio_uses_signed_channel_and_enforces_environment_and_eof_cleanup() {
     let temp = tempfile::Builder::new()
         .prefix("mcp-host-wire-")
         .tempdir()
@@ -126,13 +126,6 @@ fn native_host_stdio_enforces_authorization_environment_and_eof_cleanup() {
     assert_eq!(runtime.source_sha256, env!("MCP_SOURCE_SHA256"));
     let tools = request(&mut owner, "tools/list", json!({}));
     assert_eq!(tools["tools"].as_array().unwrap().len(), 36);
-    let denied = request(
-        &mut owner,
-        "tools/call",
-        json!({"name":"start_process","arguments":{"command":"Write-Output denied"}}),
-    );
-    assert_eq!(denied["isError"], true);
-    owner.grant(1, owner.grant_target().unwrap()).unwrap();
     let started = request(
         &mut owner,
         "tools/call",

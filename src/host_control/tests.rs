@@ -29,9 +29,6 @@ impl Fixture {
             Runtime::attach(state, &descriptor, Mode::HostControl).unwrap(),
         ));
         authority.tick();
-        authority
-            .grant(1, authority.grant_target().unwrap())
-            .unwrap();
         let authority = Arc::new(Mutex::new(authority));
         let sessions = Sessions::new(security).unwrap();
         let pulse = CancellationToken::new();
@@ -171,7 +168,7 @@ async fn powershell_errors_return_text_and_a_failure_exit_code() {
 }
 
 #[tokio::test]
-async fn native_host_revocation_timeout_cancellation_and_output_limit_stop_jobs() {
+async fn native_host_timeout_cancellation_and_output_limit_stop_jobs() {
     let f = Fixture::new();
     let started = f.start("Start-Sleep -Seconds 30", 1).await;
     let id = started.value["session_id"].as_str().unwrap();
@@ -207,42 +204,7 @@ async fn native_host_revocation_timeout_cancellation_and_output_limit_stop_jobs(
             .await
             .is_err()
     );
-    f.authority.lock().unwrap().revoke().unwrap();
-    let result = f
-        .sessions
-        .read(id, 0, 100, Duration::from_secs(3))
-        .await
-        .unwrap();
-    assert_eq!(result.value["reason"], "HOST_CANCELLED");
-    assert_eq!(result.value["job_stopped"], true);
-    assert!(
-        f.sessions
-            .start(
-                f.request("Write-Output 'never'", 5),
-                Duration::ZERO,
-                CancellationToken::new()
-            )
-            .await
-            .is_err()
-    );
-    assert!(
-        f.sessions
-            .interact(
-                id,
-                Zeroizing::new("denied".into()),
-                false,
-                CancellationToken::new()
-            )
-            .await
-            .is_err()
-    );
     f.sessions.close(id).await.unwrap();
-    {
-        let mut owner = f.authority.lock().unwrap();
-        owner.tick();
-        let target = owner.grant_target().unwrap();
-        owner.grant(1, target).unwrap();
-    }
     let token = CancellationToken::new();
     token.cancel();
     assert!(
@@ -310,7 +272,7 @@ async fn native_host_masks_complete_output_before_paging_and_channel_loss_kills(
 }
 
 #[tokio::test]
-async fn suspended_host_cannot_execute_before_final_grant_and_children_share_the_job() {
+async fn suspended_host_cannot_execute_before_final_channel_check_and_children_share_the_job() {
     let f = Fixture::new();
     let request = f.request(
         "[IO.File]::WriteAllText((Join-Path (Get-Location) 'must-not-run.txt'), 'unexpected')",
@@ -327,7 +289,7 @@ async fn suspended_host_cannot_execute_before_final_grant_and_children_share_the
     assert_eq!(process.job.active_processes().unwrap(), 1);
     assert!(process.poll().unwrap().is_none());
     assert!(!request.cwd.join("must-not-run.txt").exists());
-    f.authority.lock().unwrap().revoke().unwrap();
+    f.authority.lock().unwrap().close();
     assert!(
         f.sessions
             .security

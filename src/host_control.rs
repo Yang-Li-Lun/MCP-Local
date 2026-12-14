@@ -443,7 +443,7 @@ fn run(
             .check_host_action(&permit)?;
         process = Some(launch(&command, &record.cwd)?);
         let process = process.as_ref().unwrap();
-        // The process is suspended and already inside its Job at the final lease check.
+        // The process is suspended and already inside its Job at the final connection check.
         let mut runtime = security.lock().map_err(|_| anyhow::anyhow!(STOP))?;
         authority = Some(runtime.begin_host_session(permit)?);
         ensure!(

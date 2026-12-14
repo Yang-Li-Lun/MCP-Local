@@ -2,7 +2,7 @@ use std::{
     env, io,
     os::windows::io::{FromRawHandle, OwnedHandle},
     ptr::null,
-    time::Instant,
+    time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
 use anyhow::{Result, ensure};
@@ -28,11 +28,14 @@ pub use transport::ObservedTransport;
 
 pub const ENV_NAME: &str = "MCP_LOCAL_RUST_MONITOR";
 const PREFIX: &str = r"Local\MCP-Local-Rust.Monitor.";
-const MAGIC: u64 = 0x4d43505255535433;
+const MAGIC: u64 = 0x4d43505255535434;
 const SLOTS: usize = 16;
 const SLOT: usize = 2 * 1024 * 1024 + 16 * 1024;
 const HEADER: usize = 4096;
-const SIZE: usize = HEADER + SLOTS * SLOT;
+// Preserve the shared-memory offsets of the (UTC minute, request count) pairs.
+const TREND_OFFSET: usize = HEADER + SLOTS * SLOT + 8;
+pub const TREND_MINUTES: usize = 60;
+const SIZE: usize = TREND_OFFSET + TREND_MINUTES * 16;
 const CAPTURE: usize = 1024 * 1024;
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -99,6 +102,17 @@ pub struct Record {
 pub struct Bus {
     name: String,
     memory: Mapping,
+}
+
+fn current_minute() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() / 60
+}
+
+fn minute_slot(minute: u64) -> usize {
+    TREND_OFFSET + (minute % TREND_MINUTES as u64) as usize * 16
 }
 
 fn valid(name: &str) -> bool {
@@ -204,9 +218,45 @@ impl Bus {
         self.memory.lock(20, true)
     }
 
-    pub fn epoch(&self) -> Option<u64> {
+    pub fn count_request(&self) -> Option<u64> {
+        self.count_at(current_minute())
+    }
+
+    fn count_at(&self, minute: u64) -> Option<u64> {
         let guard = self.lock()?;
-        (guard.number(0) == MAGIC && guard.number(24) == 1).then(|| guard.number(16))
+        if guard.number(0) != MAGIC || guard.number(24) != 1 {
+            return None;
+        }
+        let slot = minute_slot(minute);
+        let count = if guard.number(slot) == minute {
+            guard.number(slot + 8)
+        } else {
+            0
+        };
+        guard.write(slot, &minute.to_le_bytes());
+        guard.write(slot + 8, &count.saturating_add(1).to_le_bytes());
+        Some(guard.number(16))
+    }
+
+    pub fn request_trend(&self) -> Option<Vec<(usize, u64)>> {
+        self.trend_at(current_minute())
+    }
+
+    fn trend_at(&self, now: u64) -> Option<Vec<(usize, u64)>> {
+        let guard = self.lock()?;
+        if guard.number(0) != MAGIC {
+            return None;
+        }
+        Some(
+            (0..TREND_MINUTES)
+                .filter_map(|age| {
+                    let minute = now.checked_sub(age as u64)?;
+                    let slot = minute_slot(minute);
+                    let count = guard.number(slot + 8);
+                    (count > 0 && guard.number(slot) == minute).then_some((age, count))
+                })
+                .collect(),
+        )
     }
 
     pub fn change(&self, enabled: Option<bool>, clear: bool) -> Result<u64> {
@@ -225,6 +275,7 @@ impl Bus {
         if clear {
             // Clear all prior payloads while the writers are excluded.
             guard.zero(HEADER, SLOTS * SLOT);
+            guard.zero(TREND_OFFSET, SIZE - TREND_OFFSET);
         }
         Ok(guard.number(8))
     }
@@ -419,6 +470,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn request_trend_skips_idle_minutes_and_respects_pause_and_clear() {
+        let bus = Bus::create().unwrap();
+        let start = current_minute();
+        assert!(bus.trend_at(start + 3).unwrap().is_empty());
+        bus.count_at(start).unwrap();
+        bus.count_at(start).unwrap();
+        bus.count_at(start + 2).unwrap();
+        assert_eq!(bus.trend_at(start + 2).unwrap(), [(0, 1), (2, 2)]);
+        assert_eq!(bus.trend_at(start + 3).unwrap(), [(1, 1), (3, 2)]);
+        assert_eq!(bus.lock().unwrap().number(minute_slot(start + 1) + 8), 0);
+        bus.change(Some(false), false).unwrap();
+        assert!(bus.count_at(start + 3).is_none());
+        bus.change(Some(true), false).unwrap();
+        bus.count_at(start + 60).unwrap();
+        assert_eq!(bus.trend_at(start + 60).unwrap(), [(0, 1), (58, 1)]);
+        assert_eq!(bus.trend_at(start + 61).unwrap(), [(1, 1), (59, 1)]);
+        assert_eq!(bus.trend_at(start + 62).unwrap(), [(2, 1)]);
+        assert!(bus.trend_at(start + 120).unwrap().is_empty());
+        bus.change(None, true).unwrap();
+        assert!(bus.trend_at(start + 60).unwrap().is_empty());
+    }
+
+    #[test]
     fn runtime_identity_requires_a_live_attachment_and_bounded_payload() {
         let receiver = Bus::create().unwrap();
         let writer = Bus::connect(receiver.name().into(), false).unwrap();
@@ -474,12 +548,16 @@ mod tests {
                 json!({"id":index,"result":{"content":[{"type":"image","data":"fixture-pixels"}]}});
             let mut record = Record::begin(request, "read_image", Mode::ReadOnly).unwrap();
             record.finish(Status::Success, Instant::now(), Some(response), None);
-            writer.publish(writer.epoch().unwrap(), &record);
+            writer.publish(writer.count_request().unwrap(), &record);
         }
         let mut cursor = 0;
         let (lost, records) = receiver.poll(&mut cursor);
         assert_eq!(lost, 2);
         assert_eq!(records.len(), SLOTS);
+        assert_eq!(
+            receiver.request_trend().unwrap().iter().map(|&(_, count)| count).sum::<u64>(),
+            (SLOTS + 2) as u64
+        );
         let last = &records.last().unwrap().2;
         assert_eq!(
             last.request.as_ref().unwrap()["params"]["arguments"]["path"],

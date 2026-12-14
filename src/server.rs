@@ -506,6 +506,7 @@ impl Workspace {
                 path(),
                 Operation::Document {
                     options: documents::Options {
+                        source_rules: budget.source_rules,
                         start: integer("start") as usize,
                         limit: limit(),
                         format_hint: args["format_hint"].as_str().map(str::to_owned),
@@ -830,6 +831,7 @@ fn bounded(value: f64, schema: &Value, minimum: &str, maximum: &str) -> bool {
 
 #[derive(Clone)]
 pub struct Server {
+    security: SharedRuntime,
     workspace: Arc<Workspace>,
     workers: Arc<Semaphore>,
     developer: Option<Arc<Developer>>,
@@ -1067,9 +1069,10 @@ fn session_result(
 }
 
 impl Server {
-    pub fn new(workspace: Workspace) -> Self {
+    fn new(workspace: Workspace, security: SharedRuntime) -> Self {
         assert_eq!(workspace.mode, Mode::ReadOnly);
         Self {
+            security,
             workspace: Arc::new(workspace),
             workers: Arc::new(Semaphore::new(MAX_WORKERS)),
             developer: None,
@@ -1100,6 +1103,7 @@ impl Server {
                 Mode::DeveloperControl,
             )?),
             workers: Arc::new(Semaphore::new(MAX_WORKERS)),
+            security: developer.security.clone(),
             developer: Some(Arc::new(developer)),
             host: None,
         })
@@ -1119,6 +1123,7 @@ impl Server {
             )?),
             workers: Arc::new(Semaphore::new(MAX_WORKERS)),
             developer: None,
+            security: security.clone(),
             host: Some(Arc::new(Host { sessions, security })),
         })
     }
@@ -1204,10 +1209,30 @@ impl Server {
         } else {
             None
         };
+        let security = self.security.clone();
         let work = tokio::task::spawn_blocking(move || {
             let _permit = permit;
             let mut budget = Budget::new(cancel);
-            let result = workspace.dispatch(
+            let mut revision = None;
+            if matches!(
+                request.name.as_ref(),
+                "read_file"
+                    | "read_files"
+                    | "read_file_ranges"
+                    | "read_host_file"
+                    | "project_context"
+                    | "search_text"
+                    | "search_texts"
+                    | "read_document"
+            ) {
+                let (stamp, rules) = security
+                    .lock()
+                    .map_err(|_| anyhow::anyhow!("SECURITY_CHANNEL_UNCONFIRMED"))?
+                    .source_rules()?;
+                revision = Some(stamp);
+                budget.source_rules = rules;
+            }
+            let mut result = workspace.dispatch(
                 &request.name,
                 request.arguments.unwrap_or_default(),
                 &mut budget,
@@ -1226,6 +1251,16 @@ impl Server {
                 },
             )?;
             budget.check()?;
+            if let Some(revision) = revision {
+                result
+                    .meta
+                    .get_or_insert_with(|| MetaObject(Map::new()))
+                    .0
+                    .insert(
+                        security::SOURCE_REVIEW.into(),
+                        json!([revision, budget.source_matches]),
+                    );
+            }
             Ok::<_, anyhow::Error>(result)
         });
         match tokio::time::timeout(TIMEOUT, work).await {
@@ -1303,11 +1338,13 @@ fn json_result(value: Value) -> Result<CallToolResult> {
     Ok(result)
 }
 
-pub async fn stdio(server: Server, security: crate::security::Runtime) -> Result<()> {
-    shared_stdio(server, Arc::new(std::sync::Mutex::new(security))).await
+pub async fn stdio(workspace: Workspace, security: crate::security::Runtime) -> Result<()> {
+    let security = Arc::new(std::sync::Mutex::new(security));
+    shared_stdio(Server::new(workspace, security)).await
 }
 
-pub async fn shared_stdio(server: Server, security: SharedRuntime) -> Result<()> {
+pub async fn shared_stdio(server: Server) -> Result<()> {
+    let security = server.security.clone();
     use crate::security::GuardedTransport;
     use rmcp::transport::async_rw::AsyncRwTransport;
 

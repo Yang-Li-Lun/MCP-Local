@@ -31,6 +31,7 @@ pub use transport::GuardedTransport;
 
 pub type SharedRuntime = Arc<Mutex<Runtime>>;
 pub const SESSION_REVISION: &str = "mcp-local/session-policy-revision";
+pub const SOURCE_REVIEW: &str = "mcp-local/source-review";
 
 pub struct SessionOutput {
     pub text: Option<String>,
@@ -56,6 +57,8 @@ struct Managed {
     pending: VecDeque<Event>,
     lost: u64,
     fault_recovery: Option<u64>,
+    heartbeat_interruptions: u64,
+    awaiting_heartbeat: bool,
     counts: Counts,
     masked_latest: bool,
 }
@@ -129,6 +132,8 @@ impl Runtime {
                 pending: VecDeque::new(),
                 lost: 0,
                 fault_recovery: None,
+                heartbeat_interruptions: 0,
+                awaiting_heartbeat: false,
                 counts: Counts::default(),
                 masked_latest: false,
             }),
@@ -210,10 +215,7 @@ impl Runtime {
         if let Some(managed) = &mut self.managed {
             let frame = managed.client.read()?;
             ensure!(
-                frame.recovery >= managed.control.recovery
-                    && frame.lease.generation >= managed.control.lease.generation
-                    && (frame.lease.generation != managed.control.lease.generation
-                        || frame.lease.deadline_ms == managed.control.lease.deadline_ms),
+                frame.recovery >= managed.control.recovery,
                 "SECURITY_CHANNEL_REPLAY"
             );
             for ack in &frame.acks {
@@ -241,6 +243,9 @@ impl Runtime {
             }
             managed.fault_recovery = None;
             self.fault = false;
+            if std::mem::take(&mut managed.awaiting_heartbeat) {
+                self.record_event(Event::new(Kind::ChannelRecovered, Risk::Low, 1)?)?;
+            }
             return Ok(());
         }
         let next = self.store.load()?;
@@ -284,27 +289,43 @@ impl Runtime {
     }
 
     pub fn protect(&mut self, payload: impl FnOnce() -> serde_json::Result<Value>) -> Output {
-        self.protect_response(None, payload)
+        self.protect_response(None, None, payload)
+    }
+
+    pub fn source_rules(&mut self) -> Result<(String, guard::SourceRules)> {
+        ensure!(self.refresh_for_output(), "SECURITY_CHANNEL_UNCONFIRMED");
+        Ok((
+            self.snapshot.revision.clone(),
+            self.guard
+                .as_ref()
+                .map(Guard::source_rules)
+                .unwrap_or_default(),
+        ))
     }
 
     fn protect_response(
         &mut self,
         session_revision: Option<&str>,
+        source: Option<&(String, guard::SourceRules)>,
         payload: impl FnOnce() -> serde_json::Result<Value>,
     ) -> Output {
-        let output = if self.response_authorized(session_revision) {
-            self.inspect(payload)
+        let output = if self.response_authorized(session_revision)
+            && source.is_none_or(|(revision, _)| *revision == self.snapshot.revision)
+        {
+            self.inspect_source(payload, source.map(|(_, rules)| *rules).unwrap_or_default())
         } else {
             Output::Blocked(BlockReason::UnconfirmedChannel)
         };
-        // Resolve the policy again before release. A save or revocation during a
+        // Resolve the policy again before release. A policy or channel change during a
         // long inspection cannot release a response inspected under an old revision.
         let mut output = output;
-        if self.managed.is_some() {
+        if self.managed.is_some() || source.is_some() {
             let before = self.snapshot.revision.clone();
             if !self.response_authorized(session_revision) || self.snapshot.revision != before {
                 output = Output::Blocked(BlockReason::UnconfirmedChannel);
             }
+        }
+        if self.managed.is_some() {
             if let Some(managed) = &mut self.managed {
                 let counter = match &output {
                     Output::Unchanged => &mut managed.counts.disabled,
@@ -346,24 +367,46 @@ impl Runtime {
                             .managed
                             .as_ref()
                             .is_some_and(|managed| fresh(managed.control.heartbeat_ms, FRESH_MS));
-                    if !transient_busy && !error.is::<policy::PendingSave>() {
+                    if error.is::<channel::ExpiredHeartbeat>() && !self.fault {
+                        let managed = self.managed.as_mut().expect("signed managed heartbeat");
+                        if !managed.awaiting_heartbeat {
+                            managed.awaiting_heartbeat = true;
+                            managed.heartbeat_interruptions += 1;
+                            self.cancel_control_sessions();
+                            if Event::channel_failed(FaultCause::HeartbeatExpired)
+                                .and_then(|event| self.record_event(event))
+                                .is_err()
+                            {
+                                self.fail_with(FaultCause::AuditUnavailable);
+                            }
+                        }
+                    } else if !transient_busy && !error.is::<policy::PendingSave>() {
                         self.fail_with(FaultCause::from_error(&error));
                     }
                     false
                 }
             }
         };
-        let control = self.managed.as_ref().map(|managed| &managed.control);
-        self.host_sessions.enforce(control.filter(|_| confirmed));
+        if !confirmed {
+            self.host_sessions.cancel_all();
+        }
         confirmed
     }
 
     fn inspect(&mut self, payload: impl FnOnce() -> serde_json::Result<Value>) -> Output {
+        self.inspect_source(payload, guard::SourceRules::default())
+    }
+
+    fn inspect_source(
+        &mut self,
+        payload: impl FnOnce() -> serde_json::Result<Value>,
+        matched: guard::SourceRules,
+    ) -> Output {
         let Some(guard) = &self.guard else {
             return Output::Unchanged;
         };
         let review = match payload() {
-            Ok(payload) => guard.inspect(payload),
+            Ok(payload) => guard.inspect_source(payload, matched),
             Err(_) => Review::Blocked {
                 findings: Vec::new(),
                 checked: false,
@@ -422,7 +465,7 @@ impl Runtime {
         if let Some(cancel) = &self.developer_session {
             cancel.cancel();
         }
-        self.host_sessions.enforce(None);
+        self.host_sessions.cancel_all();
     }
 
     pub(super) fn close_controls(&mut self) {
@@ -435,6 +478,8 @@ impl Runtime {
             managed.publish(
                 if self.fault {
                     Status::Fault
+                } else if managed.awaiting_heartbeat {
+                    Status::Attaching
                 } else {
                     Status::Ready
                 },
@@ -445,7 +490,10 @@ impl Runtime {
     }
 
     pub fn heartbeat(&mut self) {
-        if self.refresh_for_output() || self.fault {
+        if self.refresh_for_output()
+            || self.fault
+            || self.managed.as_ref().is_some_and(|m| m.awaiting_heartbeat)
+        {
             self.report_for_output();
         }
     }
@@ -479,7 +527,6 @@ impl Drop for Runtime {
 
 impl Managed {
     fn publish(&mut self, status: Status, revision: &str) -> Result<()> {
-        let host_authorized = status == Status::Ready && self.control.host_authorized();
         self.client.report(&mut Report {
             identity: self.client.identity,
             process: self.client.process,
@@ -488,10 +535,8 @@ impl Managed {
             mode: self.control.mode,
             status,
             revision: revision.into(),
-            generation: self.control.lease.generation,
             recovery: self.control.recovery,
             counters: self.counts,
-            host_authorized,
             events: self.pending.iter().cloned().collect(),
             lost_events: self.lost,
         })

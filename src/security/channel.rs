@@ -6,6 +6,7 @@ use ed25519_dalek::{Signer, SigningKey};
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use sha2::Sha256;
+#[cfg(any(feature = "desktop", test))]
 use windows_sys::Win32::System::SystemInformation::GetTickCount64;
 use windows_sys::Win32::{
     Foundation::{FILETIME, HANDLE},
@@ -47,6 +48,18 @@ impl std::fmt::Display for Busy {
 
 impl std::error::Error for Busy {}
 
+#[derive(Debug)]
+pub(super) struct ExpiredHeartbeat;
+
+impl std::fmt::Display for ExpiredHeartbeat {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SECURITY_CHANNEL_STALE")
+    }
+}
+
+impl std::error::Error for ExpiredHeartbeat {}
+
+#[cfg(any(feature = "desktop", test))]
 pub(super) fn elapsed_ms() -> u64 {
     let elapsed = unsafe { GetTickCount64() };
     #[cfg(test)]
@@ -59,8 +72,7 @@ thread_local! {
     pub(super) static SUSPENDED_MS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-// Both processes stop sending heartbeats during system sleep. Lease deadlines
-// use elapsed_ms() so sleeping cannot extend an authorization.
+// Both processes stop sending heartbeats during system sleep.
 pub(super) fn awake_ms() -> u64 {
     let mut ticks_100ns = 0;
     unsafe { QueryUnbiasedInterruptTimePrecise(&mut ticks_100ns) };
@@ -86,29 +98,6 @@ pub enum Mode {
     HostControl,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, Eq, PartialEq)]
-#[serde(deny_unknown_fields)]
-pub struct Lease {
-    pub generation: u64,
-    pub deadline_ms: u64,
-}
-
-impl Lease {
-    pub fn remaining(self) -> u64 {
-        self.deadline_ms.saturating_sub(elapsed_ms()).div_ceil(1000)
-    }
-
-    #[cfg(any(feature = "desktop", test))]
-    pub fn revoke(&mut self) -> Result<()> {
-        self.deadline_ms = 0;
-        self.generation = self
-            .generation
-            .checked_add(1)
-            .ok_or_else(|| anyhow::anyhow!(INVALID))?;
-        Ok(())
-    }
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Ack {
@@ -120,28 +109,16 @@ pub struct Ack {
 #[serde(deny_unknown_fields)]
 pub struct Control {
     pub sequence: u64,
-    pub issued_elapsed_ms: u64,
     pub heartbeat_ms: u64,
     pub policy: Policy,
     pub revision: String,
     pub mode: Mode,
-    pub lease: Lease,
     pub recovery: u64,
     pub healthy: bool,
     pub acks: Vec<Ack>,
 }
 
 impl Control {
-    pub(super) fn host_lease_required(&self) -> bool {
-        self.policy.enabled && self.policy.host_authorization
-    }
-
-    pub(super) fn host_authorized(&self) -> bool {
-        self.mode == Mode::HostControl
-            && self.healthy
-            && (!self.host_lease_required() || self.lease.remaining() != 0)
-    }
-
     fn validate(&self, mode: Mode) -> Result<()> {
         self.policy.validate()?;
         ensure!(
@@ -149,18 +126,7 @@ impl Control {
                 && self.sequence != 0
                 && self.revision == revision(&self.policy)?
                 && self.acks.len() < SLOTS
-                && self.acks.iter().all(|ack| ack.events.len() <= EVENTS)
-                && self.issued_elapsed_ms <= elapsed_ms()
-                && self
-                    .lease
-                    .deadline_ms
-                    .saturating_sub(self.issued_elapsed_ms)
-                    <= u64::from(self.policy.max_lease_minutes) * 60_000
-                && (self.healthy || self.lease.deadline_ms == 0)
-                && (self.lease.deadline_ms == 0
-                    || self.mode == Mode::HostControl
-                        && self.policy.enabled
-                        && self.policy.host_authorization),
+                && self.acks.iter().all(|ack| ack.events.len() <= EVENTS),
             "{INVALID}"
         );
         Ok(())
@@ -195,10 +161,8 @@ pub struct Report {
     pub mode: Mode,
     pub status: Status,
     pub revision: String,
-    pub generation: u64,
     pub recovery: u64,
     pub counters: Counts,
-    pub host_authorized: bool,
     pub events: Vec<Event>,
     pub lost_events: u64,
 }
@@ -398,7 +362,6 @@ impl Owner {
             .sequence
             .checked_add(1)
             .ok_or_else(|| anyhow::anyhow!(INVALID))?;
-        value.issued_elapsed_ms = elapsed_ms();
         value.heartbeat_ms = awake_ms();
         value.validate(value.mode)?;
         let data = storage::encoded(&value)?;
@@ -499,7 +462,19 @@ impl Client {
             },
             reported_ms: 0,
         };
-        let control = client.read()?;
+        // A tunnel worker may start just before the desktop renews its heartbeat.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        let control = loop {
+            match client.read() {
+                Err(error)
+                    if (error.is::<ExpiredHeartbeat>() || error.is::<Busy>())
+                        && std::time::Instant::now() < deadline =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+                result => break result?,
+            }
+        };
         ensure!(control.healthy, "{UNAVAILABLE}");
         let lock = client.channel.lock()?;
         for slot in 1..SLOTS {
@@ -512,10 +487,8 @@ impl Client {
                     heartbeat_ms: awake_ms(),
                     status: Status::Attaching,
                     revision: control.revision.clone(),
-                    generation: control.lease.generation,
                     recovery: control.recovery,
                     counters: Counts::default(),
-                    host_authorized: false,
                     events: Vec::new(),
                     lost_events: 0,
                 };
@@ -544,12 +517,15 @@ impl Client {
             control.sequence >= self.control_sequence,
             "SECURITY_CHANNEL_REPLAY"
         );
-        ensure!(
-            fresh(control.heartbeat_ms, FRESH_MS),
-            "SECURITY_CHANNEL_STALE"
-        );
         control.validate(self.mode)?;
+        let age = awake_ms()
+            .checked_sub(control.heartbeat_ms)
+            .ok_or_else(|| anyhow::anyhow!(INVALID))?;
         self.control_sequence = control.sequence;
+        if age > FRESH_MS {
+            ensure!(control.healthy, "SECURITY_AUTHORITY_UNHEALTHY");
+            return Err(ExpiredHeartbeat.into());
+        }
         Ok(control)
     }
 
@@ -588,12 +564,10 @@ mod tests {
         let policy = Policy::default();
         let control = Control {
             sequence: 0,
-            issued_elapsed_ms: 0,
             heartbeat_ms: 0,
             revision: revision(&policy).unwrap(),
             policy,
             mode: Mode::ReadOnly,
-            lease: Lease::default(),
             recovery: 0,
             healthy: true,
             acks: Vec::new(),
