@@ -332,6 +332,19 @@ fn detached_monitor_restores_main_filters_and_selection_without_changing_main() 
 }
 
 #[test]
+fn gemini_auto_requires_saved_credentials_and_respects_manual_override() {
+    set_platform(Box::new(SoftwarePlatform)).unwrap();
+    let ui = Desktop::new().unwrap();
+    ui.set_gemini_auto(true);
+    assert!(!super::gemini::should_start(&ui, true));
+    ui.set_gemini_saved(true);
+    assert!(super::gemini::should_start(&ui, false));
+    ui.set_gemini_auto(false);
+    assert!(!super::gemini::should_start(&ui, false));
+    assert!(super::gemini::should_start(&ui, true));
+}
+
+#[test]
 fn opening_desktop_connects_with_saved_preference_even_when_login_start_is_enabled() {
     let mut config = Config::default();
     config.auto_connect = true;
@@ -531,6 +544,7 @@ fn saving_keeps_new_edits_and_launch_checks_the_latest_disk_settings() {
         saved: None,
         load_failed: false,
         connection: None,
+        gemini: None,
         connection_failed: false,
         saving: None,
         stopping: false,
@@ -636,8 +650,8 @@ fn security_page_separates_draft_save_and_confirmed_event_clear() {
     assert!(!view.get_dirty());
     view.invoke_save();
     assert!(!path.exists());
-    // The top switch applies independently, including when a rule draft is invalid.
-    click(ui.window(), 127., 90.);
+    // The compact navigation switch applies independently, including when a rule draft is invalid.
+    click(ui.window(), 30., 336.);
     assert!(view.get_protection_enabled());
     view.invoke_add_rule();
     view.set_response_mode(1);
@@ -671,13 +685,13 @@ fn security_page_separates_draft_save_and_confirmed_event_clear() {
         peer.protect(sensitive),
         crate::security::Output::Blocked(crate::security::BlockReason::SensitiveContent)
     ));
-    click(ui.window(), 127., 90.);
+    click(ui.window(), 30., 336.);
     assert!(!view.get_protection_enabled());
     assert!(matches!(
         peer.protect(sensitive),
         crate::security::Output::Unchanged
     ));
-    click(ui.window(), 127., 90.);
+    click(ui.window(), 30., 336.);
     assert!(view.get_protection_enabled());
     assert!(matches!(
         peer.protect(sensitive),
@@ -825,12 +839,16 @@ fn fluent_permission_page_selects_a_draft_and_mode_confirmation_lists_approved_r
     ui.window().set_size(LogicalSize::new(1000., 750.));
     ui.set_page(3);
     ui.show().unwrap();
+    ui.set_gemini_paired(true);
+    ui.set_gemini_draft(1);
     save_fixture(ui.window(), "permission-mode.png");
     assert_eq!(ui.get_access_mode(), 0);
     click(ui.window(), 272., 178.);
     assert_eq!(ui.get_access_mode(), 1);
     click(ui.window(), 272., 218.);
     assert_eq!(ui.get_access_mode(), 2);
+    assert_eq!(ui.get_gemini_draft(), 1);
+    assert_eq!(ui.get_gemini_mode(), 0);
     click(ui.window(), 272., 138.);
     assert_eq!(ui.get_access_mode(), 0);
     ui.hide().unwrap();
@@ -880,6 +898,69 @@ fn save_fixture(window: &Window, name: &str) {
         )
         .unwrap();
     }
+}
+
+#[test]
+fn footer_connections_are_independent_on_every_page() {
+    set_platform(Box::new(SoftwarePlatform)).unwrap();
+    let ui = Desktop::new().unwrap();
+    let chat = Rc::new(Cell::new(0));
+    let gemini = Rc::new(Cell::new(0));
+    let counter = chat.clone();
+    ui.on_toggle_connection(move || counter.set(counter.get() + 1));
+    let counter = gemini.clone();
+    ui.on_toggle_gemini(move || counter.set(counter.get() + 1));
+    let window = ui.window();
+    window.set_size(LogicalSize::new(750., 550.));
+    ui.show().unwrap();
+    for page in 0..6 {
+        ui.set_page(page);
+        ui.set_active(page % 2 == 0);
+        ui.set_gemini_active(page % 2 == 0);
+        ui.set_gemini_ready(page % 2 == 0);
+        ui.set_gemini_paired(true);
+        ui.set_connection_mode("主機控制".into());
+        let status = if page % 2 == 0 {
+            "通道程序執行中"
+        } else {
+            "已停止"
+        };
+        ui.set_status(status.into());
+        ui.set_diagnostic(if page == 2 { "測試訊息" } else { "" }.into());
+        let snapshot = window.take_snapshot().unwrap();
+        if page == 0 {
+            save_fixture(window, "footer-running.png");
+        }
+        let width = snapshot.width() as usize;
+        let green_rows = snapshot
+            .as_bytes()
+            .chunks_exact(width * 4)
+            .rev()
+            .take(54)
+            .filter(|row| {
+                row.chunks_exact(4)
+                    .take(32)
+                    .any(|pixel| pixel == [40, 167, 69, 255])
+            })
+            .count();
+        if page % 2 == 0 {
+            assert!(green_rows > 10, "both service indicators should be visible");
+        } else {
+            assert_eq!(green_rows, 0);
+        }
+        click(window, 690., 523.);
+        assert_eq!((chat.get(), gemini.get()), (page, page + 1));
+        click(window, 570., 523.);
+        assert_eq!((chat.get(), gemini.get()), (page + 1, page + 1));
+    }
+    ui.set_busy(true);
+    click(window, 570., 523.);
+    click(window, 690., 523.);
+    assert_eq!((chat.get(), gemini.get()), (6, 6));
+    ui.set_gemini_active(true);
+    click(window, 690., 523.);
+    assert_eq!((chat.get(), gemini.get()), (6, 7));
+    ui.hide().unwrap();
 }
 
 #[test]
@@ -970,6 +1051,7 @@ fn six_pages_render_in_both_themes_at_three_scale_factors() {
 fn monitor_totals_use_retained_results_and_unknown_durations_sort_last() {
     let mut history = History::new().unwrap();
     let record = |id: &str, tool: &str, status, elapsed_ms| Record {
+        gemini: false,
         id: id.into(),
         time: id.into(),
         local_time: String::new(),

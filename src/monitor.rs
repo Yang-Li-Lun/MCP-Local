@@ -83,6 +83,8 @@ impl Status {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Record {
+    #[serde(default)]
+    pub gemini: bool,
     pub id: String,
     pub time: String,
     #[serde(default)]
@@ -153,7 +155,7 @@ impl Bus {
         Some(bus)
     }
 
-    fn connect(name: String, create: bool) -> Result<Self> {
+    pub(crate) fn connect(name: String, create: bool) -> Result<Self> {
         let memory = Mapping::connect(&name, SIZE, create)?;
         Ok(Self { name, memory })
     }
@@ -407,13 +409,14 @@ fn clock() -> (String, String, String) {
 }
 
 impl Record {
-    fn begin(request: Value, tool: &str, mode: Mode) -> Option<Self> {
+    pub(crate) fn begin(request: Value, tool: &str, mode: Mode) -> Option<Self> {
         let mut id = [0; 16];
         getrandom::fill(&mut id).ok()?;
         let (time, local_time, clock) = clock();
         let mut request_notes = Vec::new();
         let request = capture(request, &mut request_notes);
         Some(Self {
+            gemini: false,
             id: hex(&id),
             time,
             local_time,
@@ -429,7 +432,7 @@ impl Record {
         })
     }
 
-    fn finish(
+    pub(crate) fn finish(
         &mut self,
         status: Status,
         started: Instant,

@@ -312,7 +312,7 @@ pub fn validate_tunnel(tunnel: &str) -> Result<()> {
     Ok(())
 }
 
-fn protect(bytes: &mut [u8], decrypt: bool) -> Result<Vec<u8>> {
+pub(crate) fn protect(bytes: &mut [u8], decrypt: bool) -> Result<Vec<u8>> {
     let input = CRYPT_INTEGER_BLOB {
         cbData: bytes.len() as u32,
         pbData: bytes.as_mut_ptr(),

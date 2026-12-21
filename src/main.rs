@@ -23,6 +23,8 @@ mod developer_vm;
 mod documents;
 mod filesystem;
 mod formats;
+#[cfg(feature = "desktop")]
+mod gemini;
 mod host_control;
 mod images;
 mod incremental;
@@ -91,8 +93,10 @@ fn run() -> Result<()> {
         {
             return connection_cli::run(arguments.collect());
         }
-        if arguments.len() == 0 {
-            return desktop::run(None, false);
+        let start_gemini = arguments.len() == 1
+            && arguments.peek().is_some_and(|arg| arg == "--start-gemini");
+        if arguments.len() == 0 || start_gemini {
+            return desktop::run(None, false, start_gemini);
         }
         if arguments.len() == 1
             && arguments
@@ -103,7 +107,7 @@ fn run() -> Result<()> {
             std::process::exit(status);
         }
         if arguments.len() == 1 && arguments.peek().is_some_and(|arg| arg == startup::ARGUMENT) {
-            return desktop::run(None, true);
+            return desktop::run(None, true, false);
         }
         if arguments.len() == 1 && arguments.peek().is_some_and(|arg| arg == "--verify-vendor") {
             vendor::Vendor::open(&env::current_exe()?)?;
@@ -115,7 +119,7 @@ fn run() -> Result<()> {
                 .is_some_and(|arg| arg == "--import-settings")
         {
             let path = PathBuf::from(arguments.nth(1).unwrap());
-            return desktop::run(Some(&path), false);
+            return desktop::run(Some(&path), false, false);
         }
     }
     let mut root = None;
@@ -130,7 +134,7 @@ fn run() -> Result<()> {
             .ok_or_else(|| anyhow::anyhow!("啟動參數無效。"))?;
         if argument == "--help" || argument == "-h" {
             println!(
-                "MCP-Local Rust --root <資料夾> [--reader-settings <Base64>] [--workspace-settings <Base64>] [--access-mode read_only|developer_control|host_control]\n控制模式需要本機簽署的安全連線；主機命令另依安全政策核對本機授權。\n--connect [--access-mode <模式>]：以前景 CLI 啟動已儲存的 Rust 通道\n--set-access-mode <模式>：保存本機模式\n--import-settings <快照副本>：載入一般設定草稿\n--recover-legacy-power <power-runtime.json>：明確回復舊電源交易（會修改系統電源）"
+                "MCP-Local Rust --root <資料夾> [--reader-settings <Base64>] [--workspace-settings <Base64>] [--access-mode read_only|developer_control|host_control]\n控制模式需要本機簽署的安全連線；主機命令另依安全政策核對本機授權。\n--connect [--access-mode <模式>]：以前景 CLI 啟動已儲存的 Rust 通道\n--start-gemini：開啟桌面並啟動已儲存的 Gemini 通道\n--set-access-mode <模式>：保存本機模式\n--import-settings <快照副本>：載入一般設定草稿\n--recover-legacy-power <power-runtime.json>：明確回復舊電源交易（會修改系統電源）"
             );
             return Ok(());
         }

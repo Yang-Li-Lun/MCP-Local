@@ -27,6 +27,7 @@ use windows_sys::Win32::{
 
 const CALLBACK: u32 = WM_APP + 5;
 const CLASS: &str = "MCP-Local-Rust.Tray";
+pub const TRAY_UNAVAILABLE: &str = "系統匣圖示暫時無法使用，將自動重試。";
 
 pub enum TrayEvent {
     Open,
@@ -56,6 +57,16 @@ impl Context {
 
     fn register(&self, add_icon: impl FnOnce(HICON) -> bool) {
         self.set_registration(add_icon(self.icon.get()));
+    }
+
+    fn register_icon(&self, hwnd: HWND) {
+        self.register(|icon| {
+            let data = record(hwnd, icon);
+            // Explorer may still have our icon after a failed update or a taskbar broadcast.
+            unsafe {
+                Shell_NotifyIconW(NIM_ADD, &data) != 0 || Shell_NotifyIconW(NIM_MODIFY, &data) != 0
+            }
+        });
     }
 }
 
@@ -135,9 +146,16 @@ impl Tray {
         }
         // Keep the top-level window alive to receive TaskbarCreated even
         // when Explorer has not started at login.
-        tray.context
-            .register(|icon| unsafe { Shell_NotifyIconW(NIM_ADD, &record(hwnd, icon)) != 0 });
+        tray.context.register_icon(hwnd);
         Ok(tray)
+    }
+
+    pub fn recover(tray: &mut Option<Self>, style: usize) {
+        match tray {
+            Some(existing) if !existing.ready() => existing.context.register_icon(existing.hwnd),
+            None => *tray = Self::new(style).ok(),
+            _ => {}
+        }
     }
 
     pub fn ready(&self) -> bool {
@@ -158,7 +176,7 @@ impl Tray {
         }
         if !success {
             self.context.set_registration(false);
-            anyhow::bail!("系統匣無法使用。");
+            anyhow::bail!(TRAY_UNAVAILABLE);
         }
         Ok(())
     }
@@ -221,8 +239,7 @@ unsafe extern "system" fn window_proc(
             return 0;
         }
         if context.taskbar_created != 0 && message == context.taskbar_created {
-            context
-                .register(|icon| unsafe { Shell_NotifyIconW(NIM_ADD, &record(hwnd, icon)) != 0 });
+            context.register_icon(hwnd);
             return 0;
         }
     }
@@ -354,6 +371,32 @@ mod tests {
         assert!(matches!(tray.events.try_recv(), Ok(TrayEvent::Open)));
         assert!(tray.events.try_recv().is_err());
         // Tray::drop removes only this test's icon and window.
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows Explorer notification area"]
+    fn tray_retry_recovers_without_a_taskbar_broadcast() {
+        let mut slot = None;
+        Tray::recover(&mut slot, 0);
+        let tray = slot.as_ref().unwrap();
+        assert!(tray.ready());
+        let hwnd = tray.hwnd;
+        assert_ne!(
+            unsafe { Shell_NotifyIconW(NIM_DELETE, &record(hwnd, tray.context.icon.get())) },
+            0
+        );
+        assert!(tray.set_icon(1).is_err());
+        assert!(!tray.ready());
+        assert!(matches!(tray.events.try_recv(), Ok(TrayEvent::Lost)));
+
+        Tray::recover(&mut slot, 1);
+        let tray = slot.as_ref().unwrap();
+        assert!(tray.ready());
+        assert_eq!(tray.hwnd, hwnd);
+        // A stale local state must recover even if Explorer already has our icon.
+        tray.context.set_registration(false);
+        Tray::recover(&mut slot, 1);
+        assert!(slot.as_ref().unwrap().ready());
     }
 
     #[test]

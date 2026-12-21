@@ -5,7 +5,7 @@ pub mod channel;
 pub mod guard;
 pub mod host;
 pub mod policy;
-mod storage;
+pub(crate) mod storage;
 #[cfg(test)]
 mod tests;
 mod transport;
@@ -28,6 +28,8 @@ use self::{
 
 pub use storage::state_directory;
 pub use transport::GuardedTransport;
+#[cfg(feature = "desktop")]
+pub(crate) use transport::protect as protect_message;
 
 pub type SharedRuntime = Arc<Mutex<Runtime>>;
 pub const SESSION_REVISION: &str = "mcp-local/session-policy-revision";

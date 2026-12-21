@@ -1069,7 +1069,7 @@ fn session_result(
 }
 
 impl Server {
-    fn new(workspace: Workspace, security: SharedRuntime) -> Self {
+    pub(crate) fn new(workspace: Workspace, security: SharedRuntime) -> Self {
         assert_eq!(workspace.mode, Mode::ReadOnly);
         Self {
             security,
@@ -1078,6 +1078,16 @@ impl Server {
             developer: None,
             host: None,
         }
+    }
+
+    #[cfg(feature = "desktop")]
+    pub(crate) async fn shutdown(&self) -> Result<()> {
+        self.security.lock().map_err(|_| anyhow::anyhow!("SECURITY_UNAVAILABLE"))?.close_controls();
+        self.workspace.files.close();
+        if let Some(host) = &self.host {
+            host.sessions.shutdown().await?;
+        }
+        Ok(())
     }
 
     pub fn developer(
@@ -1277,7 +1287,7 @@ impl ServerHandler for Server {
         let (name, instructions) = if self.host.is_some() {
             (
                 "local-files-host-control",
-                "主機模式使用目前未提升權限的使用者執行 PowerShell，沒有 VM 隔離。正式入口停用，僅供離線隔離驗證。",
+                "主機模式使用目前未提升權限的使用者執行 PowerShell，沒有 VM 隔離。主機命令須遵守本機安全政策。",
             )
         } else if self.developer.is_some() {
             (

@@ -39,7 +39,7 @@ use crate::{
     connection::{Connection, Event},
     desktop_store::{Config, Conflict, Revision, Snapshot, Store},
     monitor::{Bus, Record, Status, TREND_MINUTES, presentation},
-    native_tray::{Tray, TrayEvent},
+    native_tray::{TRAY_UNAVAILABLE, Tray, TrayEvent},
     security::channel::Mode,
     settings::{ReaderSettings, fold},
     startup::{DesktopInstance, Status as StartupStatus, Task as StartupTask},
@@ -49,6 +49,7 @@ slint::include_modules!();
 
 mod appearance;
 mod details;
+mod gemini;
 use details::Reader;
 mod retry;
 mod security;
@@ -142,17 +143,18 @@ impl History {
         self.enabled = !self.enabled;
         if !self.enabled {
             self.poll();
-            self.retire_pending(Status::Paused, "監控暫停，回應未擷取。");
+            self.retire_pending(Status::Paused, "監控暫停，回應未擷取。", None);
         }
         Ok(())
     }
 
-    fn retire_pending(&mut self, status: Status, note: &str) -> bool {
+    fn retire_pending(&mut self, status: Status, note: &str, gemini: Option<bool>) -> bool {
         let mut changed = false;
         for entry in self
             .records
             .iter_mut()
             .filter(|entry| entry.record.status == Status::Running)
+            .filter(|entry| gemini.is_none_or(|source| source == entry.record.gemini))
         {
             entry.record.status = status;
             entry.record.response_notes.push(note.into());
@@ -254,6 +256,7 @@ impl Filtered {
                     return false;
                 }
                 search.is_empty()
+                    || record.gemini && "gemini".contains(&search)
                     || fold(label).contains(&search)
                     || fold(&record.tool).contains(&search)
                     || [record.request.as_ref(), record.response.as_ref()]
@@ -308,7 +311,11 @@ impl Filtered {
                     .as_str()
                     .into(),
                     tool: record.tool.as_str().into(),
-                    operation: presentation::operation(&record.tool).into(),
+                    operation: if record.gemini {
+                        format!("Gemini · {}", presentation::operation(&record.tool)).into()
+                    } else {
+                        presentation::operation(&record.tool).into()
+                    },
                     arguments: target.into(),
                     context: context.into(),
                     result: record.status.label().into(),
@@ -396,6 +403,7 @@ struct State {
     saved: Option<Snapshot>,
     load_failed: bool,
     connection: Option<Connection>,
+    gemini: Option<crate::gemini::Connection>,
     connection_failed: bool,
     saving: Option<thread::JoinHandle<()>>,
     stopping: bool,
@@ -835,6 +843,13 @@ fn finish_save(
     }
     key_status(ui, &snapshot.config);
     let icon = snapshot.config.icon;
+    if let (Some(conn), Some(old)) = (&mut state.gemini, &state.saved)
+        && conn.revision == old.revision
+        && old.config.workspace == snapshot.config.workspace
+        && old.config.reader == snapshot.config.reader
+    {
+        conn.revision = snapshot.revision;
+    }
     state.saved = Some(snapshot);
     let edited = key_edited || state.has_local_changes(ui);
     if !edited {
@@ -906,7 +921,7 @@ fn resolve_conflict(
     apply_icon(ui, tray, state.draft.icon)
 }
 
-const TRAY_UNAVAILABLE: &str = "無法註冊 Windows 系統匣，視窗將保留在工作列。";
+const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
 
 fn update_tray_status(ui: &Desktop, ready: bool) {
     ui.set_tray_ready(ready);
@@ -1086,7 +1101,7 @@ fn monitor_snapshot(
         })
     });
     serde_json::json!({
-        "source": "Rust STDIO",
+        "source": if selected.is_some_and(|r| r.gemini) { "Gemini · Streamable HTTP" } else { "Rust STDIO" },
         "connected": attached,
         "monitor_state": if !history.enabled && matches!(link, "監控中" | "等待接入") { "已暫停" } else { link },
         "records": history.records.len(),
@@ -1395,7 +1410,7 @@ fn restore_monitor_view(ui: &Desktop, monitor: &MonitorWindow) {
     monitor.set_record_tree(false);
 }
 
-pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
+pub fn run(import: Option<&Path>, at_login: bool, start_gemini: bool) -> Result<()> {
     let store = Store::new()?;
     let initial = store.load();
     if at_login {
@@ -1503,9 +1518,8 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
             }
         },
     );
-    let tray = Tray::new(applied_icon).ok();
+    let mut tray = Tray::new(applied_icon).ok();
     update_tray_status(&ui, tray.as_ref().is_some_and(Tray::ready));
-    let tray = Rc::new(tray);
     let state = Rc::new(RefCell::new(State {
         store,
         authority,
@@ -1513,6 +1527,7 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
         saved,
         load_failed,
         connection: None,
+        gemini: None,
         connection_failed: false,
         saving: None,
         stopping: false,
@@ -1522,6 +1537,7 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
         retry: RetryPolicy::new(at_login && connect_at_start),
     }));
     let history = Rc::new(RefCell::new(History::new()?));
+    gemini::bind(&ui, &state, &history);
     let main_filter = Rc::new(RefCell::new(Filtered::default()));
     let monitor_filter = Rc::new(RefCell::new(Filtered::default()));
     let (save_sender, save_receiver) = mpsc::channel();
@@ -1804,7 +1820,7 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
         let weak_about = about.as_weak();
         let weak_main_diagnostics = main_diagnostics.as_weak();
         let weak_monitor_diagnostics = monitor_diagnostics.as_weak();
-        let tray = tray.clone();
+        let mut tray_attempted = Instant::now();
         let state = state.clone();
         let history = history.clone();
         let mut appearance_checked = Instant::now();
@@ -1834,7 +1850,13 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
                 monitor.set_compact(compact(monitor.window()));
                 monitor.set_record_header_limit(monitor_header_limit(monitor.window()));
             }
-            let tray = tray.as_ref().as_ref();
+            if tray.as_ref().is_none_or(|tray| !tray.ready())
+                && tray_attempted.elapsed() >= TRAY_RETRY_INTERVAL
+            {
+                Tray::recover(&mut tray, ui.get_applied_icon() as usize);
+                tray_attempted = Instant::now();
+            }
+            let tray = tray.as_ref();
             let mut appearance_changed = tray.is_none_or(|tray| !tray.ready())
                 && appearance_checked.elapsed() >= Duration::from_secs(1);
             if let Some(tray) = tray {
@@ -1949,7 +1971,7 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
                 ui.invoke_check_startup();
             }
             let mut state = state.borrow_mut();
-            let mut closed_records = false;
+            let mut closed_records = gemini::poll(&ui, &mut state, &history);
             while let Some(event) = state
                 .connection
                 .as_ref()
@@ -1966,7 +1988,7 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
                             let mut history = history.borrow_mut();
                             closed_records |= history.poll();
                             closed_records |= history
-                                .retire_pending(Status::Disconnected, "連線已結束，回應未確認。");
+                                .retire_pending(Status::Disconnected, "連線已結束，回應未確認。", Some(false));
                         }
                         state.connection = None;
                         state.connection_failed = error.is_some() || cleanup_failed;
@@ -2037,10 +2059,11 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
                     last_trend = samples;
                 }
             }
-            let link: SharedString = history
-                .borrow()
-                .link_status(state.connection.is_some(), state.connection_failed)
-                .into();
+            let link: SharedString = if ui.get_gemini_ready() {
+                "監控中"
+            } else {
+                history.borrow().link_status(state.connection.is_some(), state.connection_failed)
+            }.into();
             if ui.get_record_link() != link {
                 ui.set_record_link(link.clone());
                 if let Some(monitor) = weak_monitor.upgrade() {
@@ -2068,8 +2091,12 @@ pub fn run(import: Option<&Path>, at_login: bool) -> Result<()> {
             ui.show()?;
         }
     }
+    if import.is_none() && !load_failed && gemini::should_start(&ui, start_gemini) {
+        ui.invoke_toggle_gemini();
+    }
     let exit = slint::run_event_loop_until_quit();
     timer.stop();
+    state.borrow_mut().gemini.take();
     if let Some(worker) = state.borrow_mut().saving.take() {
         let _ = worker.join();
     }

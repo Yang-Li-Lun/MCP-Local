@@ -61,7 +61,7 @@ impl<T> Drop for GuardedTransport<T> {
     }
 }
 
-fn protect(item: &mut TxJsonRpcMessage<RoleServer>, runtime: &mut Runtime) -> bool {
+pub(crate) fn protect(item: &mut TxJsonRpcMessage<RoleServer>, runtime: &mut Runtime) -> bool {
     match item {
         JsonRpcMessage::Response(message) => {
             let (revision, source) = if let ServerResult::CallToolResult(result) =

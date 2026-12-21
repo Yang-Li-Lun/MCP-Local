@@ -236,6 +236,35 @@ component CaptionButton inherits FocusScope {
     Tooltip { text: @markdown("\{root.label}"); }
 }
 
+component ConnectionStatus inherits HorizontalLayout {
+    in property <string> service;
+    in property <string> state-text;
+    in property <string> mode;
+    in property <string> detail;
+    in property <bool> running;
+    in property <bool> pending;
+    spacing: 8px;
+    Rectangle {
+        width: 10px;
+        Rectangle {
+            width: 10px;
+            height: 10px;
+            y: (parent.height - self.height) / 2;
+            border-radius: 5px;
+            background: WindowsContrast.colors.active ? Palette.foreground
+                : root.running ? #28a745 : root.pending ? #d99000 : #888888;
+        }
+    }
+    Text {
+        text: root.service + " · " + (root.running ? "通道執行中 · " + root.mode : root.state-text)
+            + (root.detail.is-empty ? "" : " · " + root.detail);
+        font-size: 13px;
+        font-weight: 600;
+        overflow: elide;
+        Tooltip { text: @markdown("\{parent.text}"); }
+    }
+}
+
 export component Desktop inherits Window {
     title: "MCP-Local 設定";
     no-frame: true;
@@ -268,6 +297,22 @@ export component Desktop inherits Window {
     in property <[StandardListViewItem]> exclusions;
     in-out property <string> tunnel;
     in-out property <string> api-key;
+    in-out property <string> gemini-domain;
+    in-out property <string> gemini-token;
+    in property <bool> gemini-active;
+    in property <bool> gemini-ready;
+    in property <bool> gemini-saved;
+    in-out property <bool> gemini-auto;
+    callback set-gemini-auto(bool);
+    in property <string> gemini-status;
+    in property <string> gemini-note;
+    callback toggle-gemini();
+    callback unpair-gemini();
+    callback apply-gemini-mode();
+    in property <bool> gemini-paired;
+    in property <int> gemini-mode;
+    in-out property <int> gemini-draft;
+    callback copy-gemini(bool);
     in-out property <string> file-mib;
     in-out property <string> scan-mib;
     in-out property <string> scan-files;
@@ -535,7 +580,7 @@ export component Desktop inherits Window {
                                         }
                                     }
                                     SettingsCard {
-                                        title: "連線";
+                                        title: "ChatGPT";
                                         VerticalLayout {
                                             spacing: 8px;
                                             spot := FormField { label: "通道識別碼"; text <=> root.tunnel; }
@@ -544,11 +589,38 @@ export component Desktop inherits Window {
                                         }
                                     }
                                     SettingsCard {
+                                        title: "Gemini";
+                                        VerticalLayout {
+                                            spacing: 8px;
+                                            if !root.gemini-active: FormField { label: "ngrok 網域"; text <=> root.gemini-domain; }
+                                            if !root.gemini-active: FormField {
+                                                label: root.gemini-saved ? "ngrok Authtoken（留空沿用已保存的金鑰）" : "ngrok Authtoken";
+                                                input-type: InputType.password; text <=> root.gemini-token;
+                                            }
+                                            if root.gemini-ready: Text { text: "https://" + root.gemini-domain + "/mcp"; wrap: word-wrap; }
+                                            Text { text: root.gemini-status.is-empty ? "尚未啟動" : root.gemini-status; wrap: word-wrap; }
+                                            if root.gemini-ready || root.gemini-saved: HorizontalLayout {
+                                                spacing: 8px;
+                                                alignment: start;
+                                                if root.gemini-ready: Button { text: "複製網址"; clicked => { root.copy-gemini(false); } }
+                                                if root.gemini-ready && root.gemini-mode == 0: Button { text: "複製配對碼"; clicked => { root.copy-gemini(true); } }
+                                                Button { text: "解除配對"; clicked => { root.unpair-gemini(); } }
+                                            }
+                                            if root.gemini-note != "": Text { text: root.gemini-note; wrap: word-wrap; }
+                                        }
+                                    }
+                                    SettingsCard {
                                         title: "啟動與背景執行";
                                         VerticalLayout {
                                             spacing: 8px;
                                             CheckBox { text: "啟動時縮到系統匣"; enabled: root.tray-ready; checked <=> root.start-hidden; }
                                             CheckBox { text: "Windows 登入後啟動到系統匣並自動連線"; checked <=> root.auto-start; }
+                                            CheckBox {
+                                                text: "程式啟動時自動連線 Gemini";
+                                                enabled: root.gemini-saved || root.gemini-auto;
+                                                checked <=> root.gemini-auto;
+                                                toggled => { root.set-gemini-auto(self.checked); }
+                                            }
                                             Text { text: root.startup-status; wrap: word-wrap; }
                                             HorizontalLayout {
                                                 Button { text: "更新自啟動狀態"; enabled: !root.checking-startup && !root.busy; clicked => { root.check-startup(); } }
@@ -660,7 +732,7 @@ export component Desktop inherits Window {
                                 if root.page == 3: VerticalLayout {
                                     spacing: 16px;
                                     SettingsCard {
-                                        title: "連線權限";
+                                        title: "ChatGPT";
                                         VerticalLayout {
                                             spacing: 12px;
                                             RadioGroup {
@@ -680,7 +752,35 @@ export component Desktop inherits Window {
                                             }
                                         }
                                     }
-                                    if root.active: Text { text: "目前連線：" + root.connection-mode; wrap: word-wrap; }
+                                    if root.active: Text { text: "ChatGPT 目前連線：" + root.connection-mode; wrap: word-wrap; }
+                                    SettingsCard {
+                                        title: "Gemini";
+                                        VerticalLayout {
+                                            spacing: 12px;
+                                            RadioGroup {
+                                                enabled: root.gemini-paired && !root.busy && (!root.gemini-active || root.gemini-ready);
+                                                selected(value) => { root.gemini-draft = value == "主機控制" ? 2 : value == "開發控制" ? 1 : 0; }
+                                                RadioButton { text: "唯讀"; checked: root.gemini-draft == 0; }
+                                                RadioButton { text: "開發控制"; checked: root.gemini-draft == 1; }
+                                                RadioButton { text: "主機控制"; checked: root.gemini-draft == 2; }
+                                            }
+                                            Text {
+                                                text: !root.gemini-paired ? "請先在連線設定完成 Gemini 配對。"
+                                                    : root.gemini-draft == 2 ? "36 個工具 · 以目前 Windows 使用者執行主機命令，無 VM 隔離。"
+                                                    : root.gemini-draft == 1 ? "34 個工具 · Windows Sandbox VM 可直接修改授權資料夾；工具鏈唯讀。"
+                                                    : "22 個工具 · 僅讀取授權資料夾。";
+                                                wrap: word-wrap;
+                                            }
+                                            HorizontalLayout {
+                                                alignment: start;
+                                                Button {
+                                                    text: root.gemini-active ? "套用並重連 Gemini" : "儲存 Gemini 權限";
+                                                    enabled: root.gemini-paired && root.gemini-mode != root.gemini-draft && !root.busy && (!root.gemini-active || root.gemini-ready);
+                                                    clicked => { root.apply-gemini-mode(); }
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                                 if root.page == 5: SecurityPage {}
                             }
@@ -723,37 +823,38 @@ export component Desktop inherits Window {
                     padding-left: 16px;
                     padding-right: 16px;
                     spacing: 12px;
-                    Rectangle {
-                        width: 10px;
-                        Rectangle {
-                            y: (parent.height - self.height) / 2;
-                            width: 10px;
-                            height: 10px;
-                            border-radius: 5px;
-                            background: WindowsContrast.colors.active ? Palette.foreground
-                                : root.status == "通道程序執行中" ? #28a745
-                                : root.active || root.retry-pending ? #d99000
-                                : #888888;
-                        }
-                    }
                     VerticalLayout {
                         alignment: center;
                         spacing: 2px;
                         horizontal-stretch: 1;
-                        Text { text: root.status; overflow: elide; font-weight: 600; }
-                        if !root.diagnostic.is-empty: Text {
-                            text: root.diagnostic; overflow: elide; font-size: 12px;
-                            accessible-label: root.diagnostic;
-                            Tooltip { text: @markdown("\{root.diagnostic}"); }
+                        ConnectionStatus {
+                            service: "ChatGPT";
+                            running: root.status == "通道程序執行中";
+                            pending: root.active || root.retry-pending;
+                            state-text: root.status;
+                            mode: root.connection-mode;
+                            detail: root.diagnostic;
+                        }
+                        ConnectionStatus {
+                            service: "Gemini";
+                            running: root.gemini-ready && root.gemini-paired;
+                            pending: root.gemini-active;
+                            state-text: root.gemini-ready ? "等待配對"
+                                : root.gemini-status.is-empty ? "已停止" : root.gemini-status;
+                            mode: root.gemini-mode == 2 ? "主機控制" : root.gemini-mode == 1 ? "開發控制" : "唯讀";
                         }
                     }
                     if root.page < 4: Button { text: "儲存設定"; enabled: !root.busy; clicked => { root.save(); } }
                     if root.page < 4 && root.active: Button { text: "儲存並重連"; enabled: !root.busy; clicked => { root.reconnect(); } }
                     Button {
-                        text: root.active || root.retry-pending ? "停止連線" : "啟動連線";
+                        text: root.active || root.retry-pending ? "停止 ChatGPT" : "啟動 ChatGPT";
                         enabled: !root.busy;
-                        primary: true;
                         clicked => { root.toggle-connection(); }
+                    }
+                    Button {
+                        text: root.gemini-active ? "停止 Gemini" : "啟動 Gemini";
+                        enabled: root.gemini-active || !root.busy;
+                        clicked => { root.toggle-gemini(); }
                     }
                 }
             }

@@ -1,6 +1,27 @@
 # MCP-Local Rust
 
-Windows x64 原生桌面與 STDIO MCP 服務，使用 Rust、官方 Rust MCP SDK 與 Slint Fluent。
+Windows x64 原生桌面、STDIO 與 Streamable HTTP MCP 服務，使用 Rust、官方 Rust MCP SDK 與 Slint Fluent。
+
+## Gemini 網頁版
+
+1. 在「連線設定」確認已儲存的授權資料夾。Gemini 初次配對採唯讀模式，可讀取所有已儲存的共享根目錄，沿用排除清單、讀取限制與回傳防護。
+2. 在「Gemini」輸入 ngrok 免費網域（例如 `example.ngrok-free.dev`）及 [Authtoken](https://dashboard.ngrok.com/get-started/your-authtoken) 本身，按視窗右下角的「啟動 Gemini」。程式透過 Rust SDK 直接接收 HTTPS 通道請求，不在本機開放 TCP 連接埠。通道成功建立後，網域與金鑰由 Windows DPAPI 加密，獨立保存於 `%LOCALAPPDATA%\MCP-Local-Rust\gemini.dpapi`。ChatGPT 設定仍使用 `settings.json`。
+3. 按「複製網址」，在 Gemini 的連接器新增 MCP 伺服器，貼上 `https://<網域>/mcp`。用戶端 ID 與密鑰留空，由 Gemini 動態註冊。若 ngrok 顯示訪問提示，先核對網域再繼續。
+4. 僅在自己從 Gemini 發起的授權流程中，確認網址是自己的 ngrok 網域，回到桌面按「複製配對碼」。在授權頁貼上並同意。配對碼有效 5 分鐘，只能使用一次，重新複製會使前一組失效。請勿將 Authtoken 或 ChatGPT 金鑰填入 Gemini。
+
+### 分別設定 ChatGPT 與 Gemini
+
+在「權限模式」選擇各平台的唯讀（22 個工具）、開發控制（34 個工具）或主機控制（36 個工具）。ChatGPT 使用「儲存設定」。Gemini 完成配對後，使用「套用並重連 Gemini」或離線時的「儲存 Gemini 權限」。如果一般設定有未儲存的變更，請先儲存。兩個平台共用共享資料夾和安全政策，各自維護安全通道及工作階段。
+
+開發控制可透過 Windows Sandbox 讀寫共享資料夾。主機控制直接以目前 Windows 使用者執行命令，可使用其網路、檔案與憑證，沒有 VM 隔離。切換至控制模式須在桌面確認。變更 Gemini 模式會終止該平台的舊工作階段，已連線時會以新模式重連。權限只適用於目前配對，隨權杖更新與程式重啟保留。若要重新註冊連接器，請先切回唯讀或解除配對。解除配對會停止 Gemini 連線並清除該配對的權限。
+
+授權採 OAuth 授權碼與 PKCE S256，限定 Google 的回呼網址。每次只保留一組配對。程式以 Windows DPAPI 加密保存用戶端註冊資料、權杖雜湊及授權範圍識別值，檔案為 `%LOCALAPPDATA%\MCP-Local-Rust\gemini-pairing-v1.dpapi`。存取權杖有效一小時，Gemini 可用更新權杖換發，成功後舊權杖失效。伺服器不設定配對閒置期限。
+
+「停止 Gemini」只關閉通道。重開程式或電腦後，在同一 Windows 帳戶、網域及共享範圍下可沿用配對。變更共享根目錄、排除清單或允許的檔案類型時，舊配對不適用於新範圍。若要撤銷授權，在「Gemini」按「解除配對」，保留 ngrok 金鑰及自動連線設定。首次使用或 Gemini 端已失去授權時需重新配對，必要時移除舊連接器再新增。請求監控以 Gemini 標記來源，傳輸途經 ngrok 和 Google。
+
+視窗右下角可分別啟停 ChatGPT 和 Gemini。首次成功連線後，可在「啟動與背景執行」勾選「程式啟動時自動連線 Gemini」。此選項立即保存於 `%LOCALAPPDATA%\MCP-Local-Rust\gemini-autostart.json`，下次開啟桌面時自動啟動 ngrok 通道並載入已保存的配對。若已啟用 Windows 登入啟動，登入時也會套用。匯入設定快照時不會自動連線。
+
+程式未執行時，可用 `mcp-local-rust.exe --start-gemini` 開啟桌面並使用已保存的網域與金鑰啟動 Gemini 通道。此參數只適用於這次啟動，ChatGPT 仍依原有自動連線設定執行。
 
 ## 建置與啟動
 

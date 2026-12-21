@@ -39,6 +39,7 @@ pub struct Authority {
     store: Store,
     audit: Audit,
     active: Option<Active>,
+    gemini: Option<Active>,
     approved: Option<Snapshot>,
     cold_fault: bool,
 }
@@ -70,14 +71,27 @@ impl Authority {
             store,
             audit,
             active: None,
+            gemini: None,
             approved,
             cold_fault,
         }
     }
 
     pub fn begin(&mut self, mode: Mode) -> Result<Zeroizing<String>> {
+        self.begin_channel(mode, false)
+    }
+
+    pub fn begin_gemini(&mut self, mode: Mode) -> Result<Zeroizing<String>> {
+        self.begin_channel(mode, true)
+    }
+
+    fn begin_channel(&mut self, mode: Mode, gemini: bool) -> Result<Zeroizing<String>> {
         ensure!(
-            self.active.is_none(),
+            if gemini {
+                self.gemini.is_none()
+            } else {
+                self.active.is_none()
+            },
             "SECURITY_CHANNEL_BUSY：已有本機安全連線。"
         );
         ensure!(!self.cold_fault, "{UNCONFIRMED}");
@@ -120,12 +134,28 @@ impl Authority {
         };
         active.publish()?;
         let descriptor = active.owner.descriptor()?;
-        self.active = Some(active);
+        if gemini {
+            self.gemini = Some(active);
+        } else {
+            self.active = Some(active);
+        }
         Ok(descriptor)
     }
 
     pub fn tick(&mut self) {
-        let Some(active) = &mut self.active else {
+        self.tick_channel(false);
+    }
+
+    pub fn tick_gemini(&mut self) {
+        self.tick_channel(true);
+    }
+
+    fn tick_channel(&mut self, gemini: bool) {
+        let Some(active) = (if gemini {
+            &mut self.gemini
+        } else {
+            &mut self.active
+        }) else {
             return;
         };
         if let Err(error) = active.update(&self.store, &self.audit)
@@ -136,19 +166,31 @@ impl Authority {
     }
 
     pub fn close(&mut self) {
-        if let Some(active) = &mut self.active {
+        self.close_channel(false);
+    }
+
+    pub fn close_gemini(&mut self) {
+        self.close_channel(true);
+    }
+
+    fn close_channel(&mut self, gemini: bool) {
+        let slot = if gemini {
+            &mut self.gemini
+        } else {
+            &mut self.active
+        };
+        if let Some(mut active) = slot.take() {
             let was_healthy = active.control.healthy;
             active.control.healthy = false;
             let closed = active.publish();
             let collected = active.collect(&self.audit);
             self.cold_fault |= !was_healthy || closed.is_err() || !matches!(collected, Ok(false));
         }
-        self.active = None;
     }
 
     pub fn save(&mut self, policy: Policy, expected: &str) -> Result<Snapshot> {
         Guard::new(&policy)?;
-        let Some(active) = &mut self.active else {
+        if self.active.is_none() && self.gemini.is_none() {
             ensure!(!self.cold_fault, "{UNCONFIRMED}");
             ensure!(
                 self.approved
@@ -169,58 +211,68 @@ impl Authority {
                     return Err(error);
                 }
             }
-        };
-        ensure!(active.control.healthy, "{UNCONFIRMED}");
-        ensure!(
-            active.saved.revision == expected,
-            "SECURITY_POLICY_CONFLICT：請重新讀取已儲存政策。"
-        );
-        // Withdraw permission before touching disk, including when a later write fails.
-        active.control.healthy = false;
-        if let Err(error) = active.publish() {
-            active.trip(&self.audit, FaultCause::from_error(&error));
-            return Err(error.context(UNCONFIRMED));
+        }
+        let mut channels = [&mut self.active, &mut self.gemini];
+        for active in channels.iter().filter_map(|slot| slot.as_ref()) {
+            ensure!(active.control.healthy, "{UNCONFIRMED}");
+            ensure!(
+                active.saved.revision == expected,
+                "SECURITY_POLICY_CONFLICT：請重新讀取已儲存政策。"
+            );
+        }
+        // Withdraw both grants before the shared policy changes on disk.
+        for active in channels.iter_mut().filter_map(|slot| slot.as_mut()) {
+            active.control.healthy = false;
+            if let Err(error) = active.publish() {
+                active.trip(&self.audit, FaultCause::from_error(&error));
+                return Err(error.context(UNCONFIRMED));
+            }
         }
         let saved = match self.store.save(policy, expected) {
             Ok(snapshot) => snapshot,
             Err(error) => {
-                active.trip(&self.audit, FaultCause::from_error(&error));
+                for active in channels.into_iter().flatten() {
+                    active.trip(&self.audit, FaultCause::from_error(&error));
+                }
                 return Err(error);
             }
         };
-        active.saved = saved.clone();
         self.approved = Some(saved.clone());
-        active.control.policy = saved.policy.clone();
-        active.control.revision = revision(&saved.policy)?;
-        active.resume()?;
+        for active in channels.into_iter().flatten() {
+            active.saved = saved.clone();
+            active.control.policy = saved.policy.clone();
+            active.control.revision = revision(&saved.policy)?;
+            active.resume()?;
+        }
         Ok(saved)
     }
 
     pub fn view(&self) -> View {
-        let Some(active) = &self.active else {
-            return View {
-                effective: if self.cold_fault {
-                    Effective::Fault
-                } else {
-                    Effective::NoClient
-                },
-                reports: Vec::new(),
-                can_recover: self.cold_fault,
-            };
+        let mut effective = if self.cold_fault {
+            Effective::Fault
+        } else {
+            Effective::NoClient
         };
-        let effective = active.effective();
+        let mut reports = Vec::new();
+        for active in self.active.iter().chain(self.gemini.iter()) {
+            reports.extend(active.reports.iter().cloned());
+            effective = match (effective, active.effective()) {
+                (Effective::Fault, _) | (_, Effective::Fault) => Effective::Fault,
+                (Effective::Waiting, _) | (_, Effective::Waiting) => Effective::Waiting,
+                (Effective::Confirmed, _) | (_, Effective::Confirmed) => Effective::Confirmed,
+                _ => Effective::NoClient,
+            };
+        }
         View {
             effective,
-            reports: active.reports.clone(),
+            reports,
             can_recover: effective == Effective::Fault,
         }
     }
 
     pub fn recover(&mut self) -> Result<()> {
         ensure!(
-            self.active
-                .as_ref()
-                .map_or(self.cold_fault, |active| !active.control.healthy),
+            self.view().can_recover,
             "SECURITY_RECOVERY：目前無待復原的通訊異常。"
         );
         let saved = self.store.load()?;
@@ -233,7 +285,7 @@ impl Authority {
         );
         Guard::new(&saved.policy)?;
         self.audit.load()?;
-        if let Some(active) = &mut self.active {
+        for active in self.active.iter_mut().chain(self.gemini.iter_mut()) {
             ensure!(
                 !active.collect(&self.audit)?,
                 "SECURITY_AUDIT_LOST：發現新的事件缺口，請檢視後復原。"
@@ -241,7 +293,7 @@ impl Authority {
         }
         self.audit
             .append(Event::new(Kind::ChannelRecovered, Risk::Low, 1)?)?;
-        if let Some(active) = &mut self.active {
+        for active in self.active.iter_mut().chain(self.gemini.iter_mut()) {
             active.saved = saved.clone();
             active.resume()?;
         }
