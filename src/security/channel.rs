@@ -462,10 +462,14 @@ impl Client {
             },
             reported_ms: 0,
         };
-        // A tunnel worker may start just before the desktop renews its heartbeat.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
+        // Allow the desktop to resume publishing after a temporary startup delay.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(FRESH_MS * 2);
         let control = loop {
-            match client.read() {
+            match client.read().and_then(|control| {
+                ensure!(control.healthy, "{UNAVAILABLE}");
+                client.register(&control)?;
+                Ok(control)
+            }) {
                 Err(error)
                     if (error.is::<ExpiredHeartbeat>() || error.is::<Busy>())
                         && std::time::Instant::now() < deadline =>
@@ -475,14 +479,20 @@ impl Client {
                 result => break result?,
             }
         };
-        ensure!(control.healthy, "{UNAVAILABLE}");
-        let lock = client.channel.lock()?;
+        Ok((client, control))
+    }
+
+    fn register(&mut self, control: &Control) -> Result<()> {
+        let lock = self.channel.lock()?;
+        if !fresh(control.heartbeat_ms, FRESH_MS) {
+            return Err(ExpiredHeartbeat.into());
+        }
         for slot in 1..SLOTS {
-            if client.channel.report_at(&lock, slot)?.is_none() {
+            if self.channel.report_at(&lock, slot)?.is_none() {
                 let report = Report {
-                    identity,
-                    process: client.process,
-                    mode,
+                    identity: self.identity,
+                    process: self.process,
+                    mode: self.mode,
                     sequence: 1,
                     heartbeat_ms: awake_ms(),
                     status: Status::Attaching,
@@ -492,15 +502,13 @@ impl Client {
                     events: Vec::new(),
                     lost_events: 0,
                 };
-                client.channel.write_report(&lock, slot, &report)?;
-                client.slot = slot;
-                client.reported_ms = report.heartbeat_ms;
-                break;
+                self.channel.write_report(&lock, slot, &report)?;
+                self.slot = slot;
+                self.reported_ms = report.heartbeat_ms;
+                return Ok(());
             }
         }
-        drop(lock);
-        ensure!(client.slot != 0, "SECURITY_CHANNEL_CAPACITY");
-        Ok((client, control))
+        anyhow::bail!("SECURITY_CHANNEL_CAPACITY")
     }
 
     pub fn read(&mut self) -> Result<Control> {
@@ -609,6 +617,109 @@ mod tests {
             Output::Unchanged
         ));
         assert!(owner.reports().unwrap()[0].1.events.is_empty());
+    }
+
+    #[test]
+    fn worker_attaches_after_temporary_startup_contention() {
+        let (owner, _) = started_owner();
+        let descriptor = owner.descriptor().unwrap();
+        std::thread::scope(|scope| {
+            let (held, ready) = std::sync::mpsc::channel();
+            let channel = &owner.channel;
+            scope.spawn(move || {
+                let _lock = channel.lock().unwrap();
+                held.send(()).unwrap();
+                std::thread::sleep(std::time::Duration::from_millis(800));
+            });
+            ready.recv().unwrap();
+            assert!(Client::attach(&descriptor, Mode::ReadOnly).is_ok());
+        });
+    }
+
+    #[test]
+    fn both_platforms_recover_after_contention_outlasts_the_heartbeat() {
+        use super::super::{
+            BlockReason, Output, Runtime,
+            audit::{Audit, FaultCause, Kind},
+            authority::{Authority, Effective},
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().to_owned();
+        let mut authority = Authority::new(path.clone());
+        let chat = authority.begin(Mode::HostControl).unwrap();
+        let gemini = authority.begin_gemini(Mode::HostControl).unwrap();
+        let mut runtimes = [&chat, &gemini].map(|descriptor| {
+            Runtime::attach(path.clone(), descriptor, Mode::HostControl).unwrap()
+        });
+        let channels = [&chat, &gemini].map(|descriptor| {
+            let bytes = Zeroizing::new(URL_SAFE_NO_PAD.decode(descriptor.as_bytes()).unwrap());
+            Channel::connect(&decode(&bytes).unwrap(), false).unwrap()
+        });
+        let permits = runtimes
+            .each_mut()
+            .map(|runtime| runtime.prepare_host_action().unwrap());
+        let sessions = runtimes.each_mut().map(|runtime| {
+            let permit = runtime.prepare_host_action().unwrap();
+            runtime.begin_host_session(permit).unwrap()
+        });
+        authority.tick();
+        authority.tick_gemini();
+        assert_eq!(authority.view().effective, Effective::Confirmed);
+
+        std::thread::scope(|scope| {
+            let (held, ready) = std::sync::mpsc::channel();
+            let (release, wait) = std::sync::mpsc::channel();
+            scope.spawn(move || {
+                let _chat = channels[0].lock().unwrap();
+                let _gemini = channels[1].lock().unwrap();
+                held.send(()).unwrap();
+                let _ = wait.recv_timeout(std::time::Duration::from_secs(15));
+            });
+            ready.recv().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(FRESH_MS + 50));
+            authority.tick();
+            authority.tick_gemini();
+            let waiting = authority.view().effective;
+            let denied = runtimes.each_mut().map(|runtime| {
+                let no_permit = runtime.prepare_host_action().is_err();
+                no_permit
+                    && matches!(
+                        runtime.protect(|| panic!("unconfirmed output must not be serialized")),
+                        Output::Blocked(BlockReason::UnconfirmedChannel)
+                    )
+            });
+            release.send(()).unwrap();
+            assert_eq!(waiting, Effective::Waiting);
+            assert_eq!(denied, [true, true]);
+        });
+
+        authority.tick();
+        authority.tick_gemini();
+        for ((runtime, permit), session) in runtimes.iter_mut().zip(permits).zip(sessions) {
+            runtime.heartbeat();
+            assert!(session.cancellation().is_cancelled());
+            assert!(runtime.check_host_action(&permit).is_err());
+            assert!(runtime.prepare_host_action().is_ok());
+        }
+        authority.tick();
+        authority.tick_gemini();
+        assert_eq!(authority.view().effective, Effective::Confirmed);
+        let events = Audit(path).load().unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row.event.cause == Some(FaultCause::ChannelBusy))
+                .count(),
+            2
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|row| row.event.kind == Kind::ChannelRecovered)
+                .count(),
+            2
+        );
     }
 
     #[test]

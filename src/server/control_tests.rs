@@ -59,6 +59,57 @@ fn control_manifests_keep_the_original_read_only_tools() {
 }
 
 #[test]
+fn batch_items_need_a_path_even_when_the_outer_schema_accepts_them() {
+    let root = fixture();
+    fs::write(root.path().join("sample.txt"), "first\nsecond\n").unwrap();
+    let reader = workspace(root.path(), Mode::ReadOnly, 1024);
+    let result = invoke(&reader, "read_files", json!({"files": [
+        {},
+        {"path": "sample.txt"},
+        {"path": "sample.txt", "start_line": 2, "line_count": 1},
+    ]})).unwrap();
+    let files = &result["files"];
+    assert!(files[0]["skipped_reason"].is_string());
+    assert_eq!(files[1]["returned_lines"], 2);
+    assert_eq!(files[2]["returned_lines"], 1);
+}
+
+#[test]
+fn advertised_input_limits_are_enforced_before_dispatch() {
+    let root = fixture();
+    let reader = workspace(root.path(), Mode::ReadOnly, 1024);
+    let accepts = |name, args: &Value| {
+        reader.arguments(name, args.as_object().unwrap().clone()).is_ok()
+    };
+    for (name, field, item, maximum) in [
+        ("read_files", "files", json!({"path": "a"}), 32),
+        ("read_file_ranges", "ranges", json!({"start_line": 1, "line_count": 1}), 16),
+        ("hash_files", "paths", json!("a"), 32),
+        ("find_files", "queries", json!("a"), 10),
+        ("search_texts", "queries", json!("a"), 10),
+    ] {
+        let mut args = json!({});
+        if name == "read_file_ranges" {
+            args["path"] = json!("a");
+        }
+        for size in [0, 1, maximum, maximum + 1] {
+            args[field] = Value::Array(vec![item.clone(); size]);
+            assert_eq!(accepts(name, &args), (1..=maximum).contains(&size), "{name} {size}");
+        }
+    }
+    for (name, mut args, field, maximum) in [
+        ("search_text", json!({"query": "a"}), "context_lines", 3),
+        ("search_texts", json!({"queries": ["a"]}), "context_lines", 3),
+        ("read_binary", json!({"path": "a"}), "length", 16384),
+    ] {
+        args[field] = json!(maximum);
+        assert!(accepts(name, &args), "{name}");
+        args[field] = json!(maximum + 1);
+        assert!(!accepts(name, &args), "{name}");
+    }
+}
+
+#[test]
 fn all_three_modes_register_exactly_their_contract_without_schema_drift() {
     let root = fixture();
     for (mode, count) in [

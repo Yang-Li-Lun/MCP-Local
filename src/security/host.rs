@@ -68,10 +68,12 @@ impl Runtime {
     }
 
     fn audit_host_denial<T>(&mut self, result: Result<T>) -> Result<T> {
-        if result.is_err()
-            && (self.record(Kind::CommandDenied, &[]).is_err() || self.report().is_err())
-        {
-            self.fail();
+        if result.is_err() {
+            if self.record(Kind::CommandDenied, &[]).is_ok() {
+                self.report_for_output();
+            } else {
+                self.fail();
+            }
         }
         result
     }

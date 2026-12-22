@@ -25,11 +25,10 @@ Windows x64 原生桌面、STDIO 與 Streamable HTTP MCP 服務，使用 Rust、
 
 ## 建置與啟動
 
-使用 Rust 1.95 以上及對應的 Windows C/C++ 工具鏈。請在一般 Windows 終端機執行測試，格式解析測試需要建立 AppContainer。將 Cargo 輸出指向專案外的專用目錄。
+使用 Cargo.toml 指定的最低 Rust 版本或更新版本，以及對應的 Windows C/C++ 工具鏈。在一般 Windows 終端機執行測試，格式解析測試需要建立 AppContainer。
 
 ```powershell
 $env:CARGO_TARGET_DIR = Join-Path ([IO.Path]::GetTempPath()) 'mcp-local-rust-build'
-cargo build --locked --release
 cargo test --locked
 ```
 
@@ -44,6 +43,8 @@ cargo test --locked
 登入背景程式在本機重新啟動連線或儲存並重連時，若登入自啟動與自動連線仍開啟，會重新啟用重試。取消登入自啟動只影響後續登入與重試，不停止正在執行的連線；停止目前連線請使用「停止連線」。通道啟動前會依隨附供應商版本檢查識別碼：`tunnel_` 後須為 32 個小寫英文字母或數字。
 
 ## Windows 部署
+
+本機交付使用 PowerShell 7.2 以上執行 `pwsh -File ./Update-Windows.ps1`。腳本以鎖定相依版本建置 Release，沿用打包檢查後更新根目錄的 EXE 和 SHA256SUMS.json。執行中的舊版會繼續運作，待下次啟動套用新版。可用 `pwsh -File ./tests/update-windows.ps1` 在暫存目錄測試交付及失敗回復。
 
 以預設功能建置 x64 Release，再將成品打包到已有的專案外目錄。MSVC x64 目標預設靜態連結 C 執行階段。打包會檢查 x64 PE 標頭，拒絕含 CLR 執行階段標頭的執行檔。部署包包含原生執行檔、專案授權、`THIRD-PARTY-LICENSES.txt` 與 `SHA256SUMS.json`。授權彙整以 Windows x64 GNU／MSVC 的預設相依圖為準，保留上游授權文字與聲明。變更 `Cargo.toml` 或 `Cargo.lock` 後須更新對應聲明及以 LF 正規化後的 SHA-256。打包會拒絕版本不符的授權文件。
 
@@ -80,7 +81,7 @@ AVIF 支援有界單張解碼，包括直接由 AV1 圖塊組成的格狀影像�
 
 主機命令與 stdin 在實際使用前會複核安全通道與政策，檔案變更在提交前也會複核；失去安全通訊或關閉連線時終止工作階段。回傳防護先檢查完整輸出，再依 Unicode 字元分頁，送出前再次核對政策版本。終止與關閉工具同樣需要可確認的安全連線。
 
-本機安全通訊未能確認時，請求收到 `SECURITY_CHANNEL_UNCONFIRMED`。已簽署的心跳逾時會暫停放行並取消現有控制工作。收到同一連線的新有效心跳後會重新確認政策，主機控制可建立新的工作；遭取消的開發 VM 工作階段需要重新連線。簽章、政策或事件完整性發生異常時須在本機復原。桌面只回收已關閉或已確認結束的執行層回報槽。敏感內容阻擋使用 `SECURITY_RESPONSE_BLOCKED`，無法完整掃描使用 `SECURITY_RESPONSE_SCAN_FAILED`。
+本機安全通訊未能確認時，請求收到 `SECURITY_CHANNEL_UNCONFIRMED`。ChatGPT 與 Gemini 手動連線及自動連線時，都會等待暫時忙碌的安全通道。通道運作期間發生心跳逾時時會暫停放行並取消現有控制工作。桌面重新確認政策與稽核紀錄後更新心跳，執行層收到同一連線的新有效心跳才恢復放行。主機控制可建立新的工作，遭取消的開發 VM 工作階段需要重新連線。簽章、政策或事件完整性發生異常時須在本機復原。桌面只回收已關閉或已確認結束的執行層回報槽。敏感內容阻擋使用 `SECURITY_RESPONSE_BLOCKED`，無法完整掃描使用 `SECURITY_RESPONSE_SCAN_FAILED`。
 
 三種模式均提供桌面、CLI 與通道入口。主機控制仍必須接入簽署的本機安全通道。桌面從其他模式切換為主機控制會要求本機確認。`mode_ready` 反映本機後端前置檢查；它不代表正式遠端或完整實機驗收已通過。開發模式診斷會檢查 Windows Sandbox CLI 的可信安裝位置，後端缺失時回報不可用，沒有主機 fallback。
 

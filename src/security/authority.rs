@@ -159,7 +159,7 @@ impl Authority {
             return;
         };
         if let Err(error) = active.update(&self.store, &self.audit)
-            && !(error.is::<Busy>() && active.owner.heartbeat_is_fresh())
+            && !error.is::<Busy>()
         {
             active.trip(&self.audit, FaultCause::from_error(&error));
         }
@@ -312,6 +312,9 @@ impl Active {
         if !self.control.healthy {
             return Effective::Fault;
         }
+        if !self.owner.heartbeat_is_fresh() {
+            return Effective::Waiting;
+        }
         let mut live = self
             .reports
             .iter()
@@ -330,12 +333,17 @@ impl Active {
     }
 
     fn update(&mut self, store: &Store, audit: &Audit) -> Result<()> {
-        if elapsed_ms().saturating_sub(self.verified_ms) > 1000 {
+        // Revalidate local state before renewing a heartbeat that workers could no longer accept.
+        let expired = !self.owner.heartbeat_is_fresh();
+        if expired || elapsed_ms().saturating_sub(self.verified_ms) > 1000 {
             ensure!(
                 store.load()?.revision == self.saved.revision,
                 "SECURITY_EXTERNAL_CHANGE"
             );
             self.verified_ms = elapsed_ms();
+        }
+        if expired {
+            audit.load()?;
         }
         let lost = self.collect(audit)?;
         ensure!(!lost, "SECURITY_AUDIT_LOST");
@@ -531,5 +539,35 @@ mod tests {
         let (_, policy) =
             super::super::channel::Client::attach(&descriptor, Mode::ReadOnly).unwrap();
         assert!(policy.policy.enabled);
+    }
+
+    #[test]
+    fn expired_channel_cannot_resume_with_a_damaged_audit() {
+        use super::super::{BlockReason, Output, Runtime};
+
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().to_owned();
+        let mut authority = Authority::new(directory.clone());
+        let descriptor = authority.begin(Mode::ReadOnly).unwrap();
+        let mut runtime = Runtime::attach(directory.clone(), &descriptor, Mode::ReadOnly).unwrap();
+        authority.tick();
+        assert_eq!(authority.view().effective, Effective::Confirmed);
+
+        std::fs::write(
+            directory.join("security-audit.jsonl"),
+            b"invalid audit row\n",
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(FRESH_MS + 50));
+        authority.tick();
+        runtime.heartbeat();
+        authority.tick();
+
+        assert_eq!(authority.view().effective, Effective::Fault);
+        assert!(matches!(
+            runtime.protect(|| panic!("unconfirmed output must not be serialized")),
+            Output::Blocked(BlockReason::UnconfirmedChannel)
+        ));
+        assert!(authority.recover().is_err());
     }
 }

@@ -143,7 +143,11 @@ impl Runtime {
             host_sessions: host::Sessions::default(),
             connection_closed: false,
         };
-        runtime.report()?;
+        if let Err(error) = runtime.report()
+            && !error.is::<Busy>()
+        {
+            return Err(error);
+        }
         Ok(runtime)
     }
 
@@ -358,41 +362,50 @@ impl Runtime {
     }
 
     fn refresh_for_output(&mut self) -> bool {
-        let confirmed = if self.fault && self.managed.is_none() {
-            false
-        } else {
-            match self.refresh() {
-                Ok(()) => !self.fault,
-                Err(error) => {
-                    let transient_busy = error.is::<Busy>()
-                        && self
-                            .managed
-                            .as_ref()
-                            .is_some_and(|managed| fresh(managed.control.heartbeat_ms, FRESH_MS));
-                    if error.is::<channel::ExpiredHeartbeat>() && !self.fault {
-                        let managed = self.managed.as_mut().expect("signed managed heartbeat");
-                        if !managed.awaiting_heartbeat {
-                            managed.awaiting_heartbeat = true;
-                            managed.heartbeat_interruptions += 1;
-                            self.cancel_control_sessions();
-                            if Event::channel_failed(FaultCause::HeartbeatExpired)
-                                .and_then(|event| self.record_event(event))
-                                .is_err()
-                            {
-                                self.fail_with(FaultCause::AuditUnavailable);
+        let confirmed =
+            if self.fault && self.managed.is_none() {
+                false
+            } else {
+                match self.refresh() {
+                    Ok(()) => !self.fault,
+                    Err(error) => {
+                        if error.is::<Busy>() {
+                            if self.managed.as_ref().is_some_and(|managed| {
+                                !fresh(managed.control.heartbeat_ms, FRESH_MS)
+                            }) {
+                                self.pause_channel(FaultCause::ChannelBusy);
                             }
+                        } else if error.is::<channel::ExpiredHeartbeat>() {
+                            self.pause_channel(FaultCause::HeartbeatExpired);
+                        } else if !error.is::<policy::PendingSave>() {
+                            self.fail_with(FaultCause::from_error(&error));
                         }
-                    } else if !transient_busy && !error.is::<policy::PendingSave>() {
-                        self.fail_with(FaultCause::from_error(&error));
+                        false
                     }
-                    false
                 }
-            }
-        };
+            };
         if !confirmed {
             self.host_sessions.cancel_all();
         }
         confirmed
+    }
+
+    fn pause_channel(&mut self, cause: FaultCause) {
+        let Some(managed) = &mut self.managed else {
+            return;
+        };
+        if self.fault || managed.awaiting_heartbeat {
+            return;
+        }
+        managed.awaiting_heartbeat = true;
+        managed.heartbeat_interruptions += 1;
+        self.cancel_control_sessions();
+        if Event::channel_failed(cause)
+            .and_then(|event| self.record_event(event))
+            .is_err()
+        {
+            self.fail_with(FaultCause::AuditUnavailable);
+        }
     }
 
     fn inspect(&mut self, payload: impl FnOnce() -> serde_json::Result<Value>) -> Output {
@@ -504,12 +517,15 @@ impl Runtime {
         match self.report() {
             Ok(()) => true,
             Err(error) => {
-                let transient_busy = error.is::<Busy>()
-                    && self
+                if error.is::<Busy>() {
+                    if self
                         .managed
                         .as_ref()
-                        .is_some_and(|managed| managed.client.report_is_fresh());
-                if !transient_busy {
+                        .is_some_and(|managed| !managed.client.report_is_fresh())
+                    {
+                        self.pause_channel(FaultCause::ChannelBusy);
+                    }
+                } else {
                     self.fail_with(FaultCause::from_error(&error));
                 }
                 false
