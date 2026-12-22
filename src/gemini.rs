@@ -11,7 +11,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, mpsc},
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio_util::sync::CancellationToken;
 use zeroize::Zeroizing;
@@ -102,6 +102,53 @@ fn save(path: &Path, host: &str, token: &str) -> Result<()> {
     storage::replace(&directory, FILE, &protect(&mut bytes, false)?)
 }
 
+#[derive(Debug)]
+pub struct NetworkFailure(pub crate::connection::RetryableFailure);
+
+impl std::fmt::Display for NetworkFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ngrok 網路連線中斷。")
+    }
+}
+
+impl std::error::Error for NetworkFailure {}
+
+fn network_failure(stable_run: bool) -> anyhow::Error {
+    NetworkFailure(crate::connection::RetryableFailure { stable_run }).into()
+}
+
+fn transient(error: &ngrok::session::ConnectError) -> bool {
+    use ngrok::session::ConnectError;
+    match error {
+        ConnectError::Tcp(_) | ConnectError::Start(_) => true,
+        ConnectError::Auth(rpc) | ConnectError::Rebind(rpc) => rpc_transport(rpc),
+        _ => false,
+    }
+}
+
+// ngrok RPC transport errors carry an underlying cause. Server rejections
+// do not. Never use provider message text to decide whether to retry.
+fn rpc_transport(error: &(dyn std::error::Error + 'static)) -> bool {
+    error
+        .source()
+        .is_some_and(|cause| !cause.is::<serde_json::Error>())
+}
+
+async fn watch_heartbeat(
+    mut pulses: tokio::sync::watch::Receiver<()>,
+    limit: Duration,
+) -> Result<()> {
+    loop {
+        match tokio::time::timeout(limit, pulses.changed()).await {
+            Ok(Ok(())) => continue,
+            // Allow the stream to report its specific close reason first.
+            Ok(Err(_)) => tokio::time::sleep(limit).await,
+            Err(_) => {}
+        }
+        return Err(network_failure(false));
+    }
+}
+
 pub struct Connection {
     pub revision: Revision,
     pub mode: Mode,
@@ -110,6 +157,7 @@ pub struct Connection {
     auth: Arc<oauth::Auth>,
     cancel: CancellationToken,
     ready: mpsc::Receiver<()>,
+    pub pending_token: Zeroizing<String>,
     worker: Option<thread::JoinHandle<Result<()>>>,
 }
 
@@ -205,7 +253,9 @@ impl Connection {
         authority: Shared,
         domain: String,
         mut token: Zeroizing<String>,
+        previous: Option<&Self>,
     ) -> Result<Self> {
+        let pending_token = token.clone();
         let remember = !token.is_empty();
         if !remember {
             let (saved, secret) = load(&path)?.context("請先輸入 ngrok Authtoken。")?;
@@ -218,6 +268,12 @@ impl Connection {
         let revision = snapshot.revision;
         let auth = open_pairing(&path, snapshot, &domain)?;
         let mode = auth.mode;
+        if let Some(previous) = previous {
+            ensure!(
+                auth.client_id() == previous.client_id() && mode == previous.mode,
+                "Gemini 配對已變更，請重新確認。"
+            );
+        }
         let login = auth.clone();
         let host = domain.clone();
         let (tx, ready) = mpsc::channel();
@@ -259,7 +315,9 @@ impl Connection {
                         let pulse = runtime.clone();
                         let heartbeat = tokio::spawn(async move {
                             let mut timer = tokio::time::interval(Duration::from_millis(100));
-                            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                            timer.set_missed_tick_behavior(
+                                tokio::time::MissedTickBehavior::Skip,
+                            );
                             loop {
                                 timer.tick().await;
                                 let Ok(mut owner) = authority.lock() else {
@@ -271,37 +329,62 @@ impl Connection {
                                 runtime.heartbeat();
                             }
                         });
-                        let server =
-                            build_server(snapshot.config, mode, runtime.clone(), guard.as_ref())
-                                .await?;
+                        let server = build_server(
+                            snapshot.config,
+                            mode,
+                            runtime.clone(),
+                            guard.as_ref(),
+                        )
+                        .await?;
                         let router = oauth::routes(
                             login,
                             service::router(&host, server.clone(), runtime, mode, bus),
                         );
                         let mut requests = tokio::task::JoinSet::new();
+                        let (pulse_tx, pulse_rx) = tokio::sync::watch::channel(());
                         let run = async {
-                            let mut tunnel = tokio::time::timeout(Duration::from_secs(45), async {
-                                let session = ngrok::Session::builder()
-                                    .authtoken(token.as_str())
-                                    .connect()
-                                    .await
-                                    .map_err(|_| {
-                                        anyhow::anyhow!("ngrok 連線失敗，請檢查網路和 Authtoken。")
-                                    })?;
-                                session
-                                    .http_endpoint()
-                                    .scheme(Scheme::HTTPS)
-                                    .domain(&host)
-                                    .listen()
-                                    .await
-                                    .map_err(|_| {
-                                        anyhow::anyhow!(
-                                            "ngrok 無法開啟網址，請確認網域歸屬及使用狀態。"
-                                        )
-                                    })
-                            })
-                            .await
-                            .context("ngrok 連線逾時。")??;
+                            let mut tunnel =
+                                tokio::time::timeout(Duration::from_secs(45), async {
+                                    let session = ngrok::Session::builder()
+                                        .authtoken(token.as_str())
+                                        .handle_heartbeat(move |latency: Option<Duration>| {
+                                            if latency.is_some() {
+                                                pulse_tx.send_replace(());
+                                            }
+                                            async { Ok(()) }
+                                        })
+                                        // Let the SDK reconnect immediately once. The desktop
+                                        // owns subsequent waits and revalidates the saved grant.
+                                        .reconnect_policy(|| {
+                                            |_: &ngrok::session::ConnectError| None
+                                        })
+                                        .connect()
+                                        .await
+                                        .map_err(|error| {
+                                            if transient(&error) {
+                                                return network_failure(false);
+                                            }
+                                            anyhow::anyhow!(
+                                                "ngrok 連線失敗，請檢查網路和 Authtoken。"
+                                            )
+                                        })?;
+                                    session
+                                        .http_endpoint()
+                                        .scheme(Scheme::HTTPS)
+                                        .domain(&host)
+                                        .listen()
+                                        .await
+                                        .map_err(|error| {
+                                            if rpc_transport(&error) {
+                                                return network_failure(false);
+                                            }
+                                            anyhow::anyhow!(
+                                                "ngrok 無法開啟網址，請確認網域歸屬及使用狀態。"
+                                            )
+                                        })
+                                })
+                                .await
+                                .map_err(|_| network_failure(false))??;
                             ensure!(
                                 tunnel.url().trim_end_matches('/') == format!("https://{host}"),
                                 "ngrok 回報的網域不符。"
@@ -312,16 +395,38 @@ impl Connection {
                             }
                             drop(token);
                             let _ = tx.send(());
-                            // ngrok owns reconnection. Never bind a local TCP port.
+                            let started = Instant::now();
+                            let watchdog =
+                                watch_heartbeat(pulse_rx, Duration::from_secs(75));
+                            tokio::pin!(watchdog);
                             let slots = Arc::new(tokio::sync::Semaphore::new(32));
                             loop {
-                                let permit = slots.clone().acquire_owned().await?;
-                                let conn = tunnel
-                                    .try_next()
-                                    .await
-                                    .ok()
-                                    .flatten()
-                                    .context("ngrok 通道已中斷，請重新啟動 Gemini。")?;
+                                let permit = tokio::select! {
+                                    result = &mut watchdog => return result,
+                                    permit = slots.clone().acquire_owned() => permit?,
+                                };
+                                let incoming = tokio::select! {
+                                    result = &mut watchdog => return result,
+                                    incoming = tunnel.try_next() => incoming,
+                                };
+                                use ngrok::tunnel::AcceptError;
+                                let conn = match incoming {
+                                    Ok(Some(conn)) => conn,
+                                    Err(AcceptError::Reconnect(err)) if !transient(&err) => {
+                                        anyhow::bail!("ngrok 無法重新連線，請確認授權及網域。");
+                                    }
+                                    Ok(None)
+                                    | Err(
+                                        AcceptError::Transport(_) | AcceptError::Reconnect(_),
+                                    ) => {
+                                        return Err(network_failure(
+                                            started.elapsed() >= Duration::from_secs(60),
+                                        ));
+                                    }
+                                    Err(_) => {
+                                        anyhow::bail!("ngrok 已關閉通道，請確認網域及授權。")
+                                    }
+                                };
                                 let service = TowerToHyperService::new(router.clone());
                                 while requests.try_join_next().is_some() {}
                                 requests.spawn(async move {
@@ -362,12 +467,17 @@ impl Connection {
             auth,
             cancel,
             ready,
+            pending_token,
             worker: Some(worker),
         })
     }
 
-    pub fn connected(&self) -> bool {
-        self.ready.try_recv().is_ok()
+    pub fn connected(&mut self) -> bool {
+        if self.ready.try_recv().is_ok() {
+            self.pending_token = Zeroizing::default();
+            return true;
+        }
+        false
     }
     pub fn paired(&self) -> bool {
         self.auth.paired()

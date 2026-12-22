@@ -51,7 +51,7 @@ mod appearance;
 mod details;
 mod gemini;
 use details::Reader;
-mod retry;
+pub(crate) mod retry;
 mod security;
 use retry::RetryPolicy;
 #[cfg(test)]
@@ -411,6 +411,7 @@ struct State {
     restart: bool,
     at_login: bool,
     retry: RetryPolicy,
+    gemini_retry: RetryPolicy,
 }
 
 impl State {
@@ -828,7 +829,7 @@ fn finish_save(
     request: SaveRequest,
     snapshot: Snapshot,
 ) -> Result<()> {
-    if !snapshot.config.auto_start || !snapshot.config.auto_connect {
+    if state.retry.waiting() && state.revision() != Some(snapshot.revision) {
         state.cancel_retry(ui);
     }
     let mode_changed = state
@@ -863,10 +864,7 @@ fn finish_save(
     });
     let restart = !edited && (mode_changed || matches!(request.action, Action::Restart));
     if !edited && matches!(request.action, Action::Start | Action::Restart) {
-        let config = &state.saved.as_ref().unwrap().config;
-        state
-            .retry
-            .restart(state.at_login && config.auto_start && config.auto_connect);
+        state.retry.restart(true);
         ui.set_retry_pending(false);
     }
     let icon_result = apply_icon(ui, tray, icon);
@@ -913,7 +911,7 @@ fn resolve_conflict(
         .as_ref()
         .map_or_else(Config::default, |snapshot| snapshot.config.clone());
     state.saved = saved;
-    if !state.draft.auto_start || !state.draft.auto_connect {
+    if state.retry.waiting() {
         state.cancel_retry(ui);
     }
     fill_settings(ui, &state.draft);
@@ -1528,13 +1526,14 @@ pub fn run(import: Option<&Path>, at_login: bool, start_gemini: bool) -> Result<
         load_failed,
         connection: None,
         gemini: None,
+        gemini_retry: RetryPolicy::new(false),
         connection_failed: false,
         saving: None,
         stopping: false,
         cleanup_failed: false,
         restart: false,
         at_login,
-        retry: RetryPolicy::new(at_login && connect_at_start),
+        retry: RetryPolicy::new(connect_at_start),
     }));
     let history = Rc::new(RefCell::new(History::new()?));
     gemini::bind(&ui, &state, &history);

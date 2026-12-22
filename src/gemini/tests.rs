@@ -455,3 +455,25 @@ async fn pairing_pkce_read_only_mcp_and_refresh() {
     );
     assert!(!oauth::Auth::open(HOST, &path, [1; 32]).unwrap().paired());
 }
+
+#[test]
+fn network_loss_retries_but_tls_failure_and_cancellation_stop() {
+    use ngrok::session::ConnectError;
+    assert!(transient(&ConnectError::Tcp(
+        std::io::ErrorKind::TimedOut.into()
+    )));
+    assert!(!transient(&ConnectError::Tls(
+        std::io::ErrorKind::InvalidData.into()
+    )));
+    assert!(!transient(&ConnectError::Canceled));
+}
+
+#[tokio::test]
+async fn stalled_session_without_heartbeats_reports_network_failure() {
+    let (sender, receiver) = tokio::sync::watch::channel(());
+    sender.send_replace(());
+    let error = watch_heartbeat(receiver, Duration::from_millis(10))
+        .await
+        .unwrap_err();
+    assert!(!error.downcast_ref::<NetworkFailure>().unwrap().0.stable_run);
+}

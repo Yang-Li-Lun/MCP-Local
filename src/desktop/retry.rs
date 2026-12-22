@@ -2,14 +2,14 @@ use std::time::{Duration, Instant};
 
 use crate::connection::RetryableFailure;
 
-pub(super) struct RetryPolicy {
+pub(crate) struct RetryPolicy {
     enabled: bool,
     attempt: usize,
     pending: Option<Instant>,
 }
 
 impl RetryPolicy {
-    pub(super) fn new(enabled: bool) -> Self {
+    pub(crate) fn new(enabled: bool) -> Self {
         Self {
             enabled,
             attempt: 0,
@@ -17,19 +17,19 @@ impl RetryPolicy {
         }
     }
 
-    pub(super) fn enabled(&self) -> bool {
+    pub(crate) fn enabled(&self) -> bool {
         self.enabled
     }
 
-    pub(super) fn restart(&mut self, enabled: bool) {
+    pub(crate) fn restart(&mut self, enabled: bool) {
         *self = Self::new(enabled);
     }
 
-    pub(super) fn waiting(&self) -> bool {
+    pub(crate) fn waiting(&self) -> bool {
         self.pending.is_some()
     }
 
-    pub(super) fn schedule(&mut self, now: Instant, failure: RetryableFailure) -> Option<Duration> {
+    pub(crate) fn schedule(&mut self, now: Instant, failure: RetryableFailure) -> Option<Duration> {
         if !self.enabled {
             return None;
         }
@@ -46,7 +46,7 @@ impl RetryPolicy {
         Some(delay)
     }
 
-    pub(super) fn take_due(&mut self, now: Instant) -> bool {
+    pub(crate) fn take_due(&mut self, now: Instant) -> bool {
         if self.pending.is_some_and(|deadline| now >= deadline) {
             self.pending = None;
             true
@@ -55,7 +55,7 @@ impl RetryPolicy {
         }
     }
 
-    pub(super) fn cancel(&mut self) -> bool {
+    pub(crate) fn cancel(&mut self) -> bool {
         self.enabled = false;
         self.pending.take().is_some()
     }
@@ -66,7 +66,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn login_only_backoff_jitters_caps_resets_and_cancels() {
+    fn backoff_jitters_caps_resets_and_cancels() {
         let now = Instant::now();
         let transient = RetryableFailure { stable_run: false };
         assert!(RetryPolicy::new(false).schedule(now, transient).is_none());

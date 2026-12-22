@@ -545,6 +545,7 @@ fn saving_keeps_new_edits_and_launch_checks_the_latest_disk_settings() {
         load_failed: false,
         connection: None,
         gemini: None,
+        gemini_retry: RetryPolicy::new(false),
         connection_failed: false,
         saving: None,
         stopping: false,
@@ -580,6 +581,27 @@ fn saving_keeps_new_edits_and_launch_checks_the_latest_disk_settings() {
     ui.set_api_key("".into());
     fill_settings(&ui, &config);
     assert!(state.connection_config(&ui).is_ok());
+    let history = History::new().unwrap();
+    let snapshot = state.store.load().unwrap().unwrap();
+    // This fixture deliberately lacks a valid tunnel. A manual start must arm
+    // recovery without enabling either startup preference.
+    assert!(!state.at_login && !config.auto_start && !config.auto_connect);
+    assert!(
+        finish_save(
+            &ui,
+            &mut state,
+            &history,
+            None,
+            SaveRequest {
+                action: Action::Start,
+                key_hash: Sha256::digest(b"").into(),
+                had_changes: false
+            },
+            snapshot,
+        )
+        .is_err()
+    );
+    assert!(state.retry.enabled());
     ui.set_auto_start(true);
     let draft = super::collect(&ui, &state).unwrap();
     assert!(draft.auto_start && draft.auto_connect);
@@ -590,7 +612,6 @@ fn saving_keeps_new_edits_and_launch_checks_the_latest_disk_settings() {
     assert!(state.connection_config(&ui).err().unwrap().is::<Conflict>());
     assert_ne!(state.revision(), Some(external.revision));
 
-    let history = History::new().unwrap();
     let now = Instant::now();
     for dirty in [false, true] {
         if dirty {
@@ -616,6 +637,21 @@ fn saving_keeps_new_edits_and_launch_checks_the_latest_disk_settings() {
         };
         assert!(ui.get_diagnostic().contains(expected));
     }
+
+    let state = Rc::new(std::cell::RefCell::new(state));
+    let history = Rc::new(std::cell::RefCell::new(history));
+    super::gemini::bind(&ui, &state, &history);
+    state.borrow_mut().gemini_retry.restart(true);
+    state
+        .borrow_mut()
+        .gemini_retry
+        .schedule(now, RetryableFailure { stable_run: false })
+        .unwrap();
+    ui.set_gemini_active(true);
+    ui.invoke_toggle_gemini();
+    assert!(!ui.get_gemini_active());
+    assert!(!state.borrow().gemini_retry.waiting());
+    assert_eq!(ui.get_gemini_status(), "已停止");
 }
 
 #[test]

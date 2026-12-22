@@ -1,6 +1,7 @@
 use std::{
     env,
     io::{self, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream},
     os::windows::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
         process::CommandExt,
@@ -67,6 +68,7 @@ const SECURITY_UNCONFIRMED: &str = "SECURITY_UNCONFIRMED：無法確認本機安
 const MAX_INPUT: usize = 128 * 1024;
 const WORKER_VENDOR_START_FAILED: i32 = 70;
 const WORKER_VENDOR_FAILED: i32 = 71;
+const WORKER_UNHEALTHY: i32 = 72;
 const WORKER_READY: u8 = 1;
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -433,6 +435,9 @@ fn finish_stage(stage: Stage, status: ExitStatus, started_for: Option<Duration>)
     let message = match (status.code(), started_for) {
         (Some(0), Some(_)) if !matches!(stage, Stage::Run) => return Ok(()),
         (Some(WORKER_VENDOR_START_FAILED), None) => "無法啟動通道程式。",
+        (Some(WORKER_UNHEALTHY), Some(_)) if matches!(stage, Stage::Run) => {
+            "持續未就緒，正在重新建立通道。"
+        }
         (Some(WORKER_VENDOR_FAILED), Some(_)) => "失敗。請檢查網路、通道設定及金鑰。",
         (Some(0), Some(_)) => "已結束。",
         _ => bail!(
@@ -444,7 +449,8 @@ fn finish_stage(stage: Stage, status: ExitStatus, started_for: Option<Duration>)
     Err(VendorFailure {
         stage,
         message,
-        stable_run: matches!(stage, Stage::Run)
+        stable_run: status.code() != Some(WORKER_UNHEALTHY)
+            && matches!(stage, Stage::Run)
             && started_for.is_some_and(|time| time >= Duration::from_secs(60)),
     }
     .into())
@@ -524,6 +530,32 @@ fn mcp_command(exe: &Path, request: &Request) -> Result<String> {
     Ok(command)
 }
 
+fn probe_ready(addr: SocketAddr) -> io::Result<bool> {
+    let timeout = Duration::from_secs(2);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    stream.set_write_timeout(Some(timeout))?;
+    write!(
+        stream,
+        "GET /readyz HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+    )?;
+    let deadline = Instant::now() + timeout;
+    let mut response = [0; 4096];
+    let mut used = 0;
+    while used < response.len() {
+        let Some(left) = deadline.checked_duration_since(Instant::now()) else {
+            return Ok(false);
+        };
+        stream.set_read_timeout(Some(left))?;
+        let count = stream.read(&mut response[used..])?;
+        if count == 0 {
+            let bytes = &response[..used];
+            return Ok(bytes.starts_with(b"HTTP/1.1 200 ") && bytes.ends_with(b"\r\n\r\nready"));
+        }
+        used += count;
+    }
+    Ok(false)
+}
+
 pub fn worker() -> Result<i32> {
     let mut bytes = Zeroizing::new(Vec::new());
     io::stdin()
@@ -594,6 +626,11 @@ pub fn worker() -> Result<i32> {
     process
         .args(["--profile", PROFILE, "--profile-dir"])
         .arg(profiles.path());
+    let health = if matches!(request.stage, Stage::Run) {
+        Some(TcpListener::bind(("127.0.0.1", 0))?.local_addr()?)
+    } else {
+        None
+    };
     if matches!(request.stage, Stage::Init) {
         process.args([
             "--sample",
@@ -608,7 +645,7 @@ pub fn worker() -> Result<i32> {
     } else {
         process.args([
             "--health.listen-addr",
-            "127.0.0.1:0",
+            &health.map_or_else(|| "127.0.0.1:0".into(), |addr| addr.to_string()),
             "--control-plane.tunnel-id",
             &request.tunnel,
             "--mcp.command",
@@ -631,6 +668,25 @@ pub fn worker() -> Result<i32> {
         let _ = child.kill();
         let _ = child.wait();
         return Err(error).context("無法回報通道啟動狀態。");
+    }
+    if let Some(addr) = health {
+        // The parent owns the Windows Job and confirms cleanup before retrying.
+        let mut failures = 0;
+        let mut next = Instant::now() + Duration::from_secs(10);
+        while child.try_wait()?.is_none() {
+            if Instant::now() >= next {
+                failures = if probe_ready(addr).unwrap_or(false) {
+                    0
+                } else {
+                    failures + 1
+                };
+                if failures >= 6 {
+                    return Ok(WORKER_UNHEALTHY);
+                }
+                next = Instant::now() + Duration::from_secs(10);
+            }
+            thread::sleep(Duration::from_millis(200));
+        }
     }
     Ok(if child.wait()?.success() {
         0
@@ -715,12 +771,43 @@ mod tests {
             (Stage::Doctor, WORKER_VENDOR_FAILED, short, false),
             (Stage::Run, WORKER_VENDOR_FAILED, short, false),
             (Stage::Run, 0, stable, true),
+            (Stage::Run, WORKER_UNHEALTHY, stable, false),
         ] {
             let error = finish_stage(stage, exit(code), running).unwrap_err();
             assert_eq!(
                 error.downcast_ref::<VendorFailure>().unwrap().stable_run,
                 stable_run
             );
+        }
+    }
+
+    #[test]
+    fn health_requires_ready_response_from_the_tunnel() {
+        for (status, body, ready) in [
+            ("200 OK", "ready", true),
+            ("503 Unavailable", "ready", false),
+            ("200 OK", "live", false),
+        ] {
+            let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let server = thread::spawn(move || {
+                let (mut socket, _) = listener.accept().unwrap();
+                let mut request = [0; 512];
+                let mut len = 0;
+                while !request[..len].ends_with(b"\r\n\r\n") {
+                    let count = socket.read(&mut request[len..]).unwrap();
+                    assert_ne!(count, 0);
+                    len += count;
+                }
+                assert!(request.starts_with(b"GET /readyz HTTP/1.1\r\n"));
+                write!(
+                    socket,
+                    "HTTP/1.1 {status}\r\nConnection: close\r\n\r\n{body}"
+                )
+                .unwrap();
+            });
+            assert_eq!(probe_ready(addr).unwrap(), ready);
+            server.join().unwrap();
         }
     }
 

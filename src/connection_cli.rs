@@ -7,7 +7,7 @@ use std::{
         mpsc,
     },
     thread,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -186,9 +186,11 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
     if !config.key_present() {
         config.update_key(&read_key()?)?;
     }
-    let authority = Arc::new(Mutex::new(Authority::new(store.path)));
+    let authority = Arc::new(Mutex::new(Authority::new(store.path.clone())));
     let monitor = crate::monitor::Bus::create()?;
-    let connection = Connection::start(config, monitor.name().into(), authority.clone())?;
+    let mut policy = crate::desktop::retry::RetryPolicy::new(true);
+    let connect = || Connection::start(config.clone(), monitor.name().into(), authority.clone());
+    let mut connection = connect()?;
     println!("輸入 stop 或按 Ctrl+C 停止並清理連線。");
     let (send, input) = mpsc::sync_channel(8);
     thread::spawn(move || {
@@ -232,6 +234,7 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
         while let Ok(line) = input.try_recv() {
             let line = line.trim();
             if line == "stop" {
+                STOP.store(true, Ordering::Release);
                 connection.stop();
             }
         }
@@ -243,10 +246,36 @@ pub fn run(args: Vec<OsString>) -> Result<()> {
             Ok(Event::Finished {
                 error,
                 cleanup_failed,
-                ..
+                retry,
             }) => {
                 drop(connection);
                 ensure!(!cleanup_failed, "RESOURCE_CLEANUP_FAILED");
+                if let Some(delay) =
+                    retry.and_then(|failure| policy.schedule(Instant::now(), failure))
+                {
+                    println!("連線暫時失敗，約 {:.0} 秒後重試", delay.as_secs_f64());
+                    while !policy.take_due(Instant::now()) {
+                        if STOP.load(Ordering::Acquire) {
+                            return Ok(());
+                        }
+                        match input.recv_timeout(Duration::from_millis(100)) {
+                            Ok(line) if line.trim() == "stop" => return Ok(()),
+                            Err(mpsc::RecvTimeoutError::Disconnected) => return Ok(()),
+                            _ => {}
+                        }
+                    }
+                    ensure!(
+                        store
+                            .load()?
+                            .is_some_and(|s| s.revision == snapshot.revision),
+                        "設定已變更，請重新啟動連線。"
+                    );
+                    if STOP.load(Ordering::Acquire) {
+                        return Ok(());
+                    }
+                    connection = connect()?;
+                    continue;
+                }
                 if let Some(error) = error {
                     bail!("{error}");
                 }

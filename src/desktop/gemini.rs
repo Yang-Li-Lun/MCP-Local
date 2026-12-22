@@ -3,7 +3,7 @@ use crate::gemini::{Connection, domain, saved_domain};
 use crate::security::channel::Mode;
 use anyhow::{Result, ensure};
 use slint::ComponentHandle;
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, rc::Rc, time::Instant};
 use zeroize::Zeroizing;
 
 pub(super) fn should_start(ui: &Desktop, requested: bool) -> bool {
@@ -24,7 +24,18 @@ fn start(ui: &Desktop, state: &mut State, history: &History) -> Result<()> {
         .as_ref()
         .ok_or_else(|| anyhow::anyhow!("請先儲存共享資料夾。"))?;
     let host = domain(&ui.get_gemini_domain())?;
-    let token = Zeroizing::new(ui.get_gemini_token().trim().to_owned());
+    let token = if let Some(previous) = &state.gemini {
+        ensure!(
+            previous.revision == snapshot.revision
+                && previous.domain == host
+                && ui.get_gemini_token().is_empty(),
+            "設定已變更，請重新啟動 Gemini。"
+        );
+        previous.pending_token.clone()
+    } else {
+        state.gemini_retry.restart(true);
+        Zeroizing::new(ui.get_gemini_token().trim().to_owned())
+    };
     state.gemini = Some(Connection::start(
         state.store.path.clone(),
         snapshot,
@@ -32,6 +43,7 @@ fn start(ui: &Desktop, state: &mut State, history: &History) -> Result<()> {
         state.authority.clone(),
         host.clone(),
         token,
+        state.gemini.as_ref(),
     )?);
     let connection = state.gemini.as_ref().unwrap();
     reflect_mode(ui, connection.mode, connection.paired());
@@ -150,12 +162,14 @@ pub(super) fn bind(ui: &Desktop, state: &Rc<RefCell<State>>, history: &Rc<RefCel
             ) {
                 return;
             }
-            let state = state.borrow();
+            let mut state = state.borrow_mut();
             if crate::gemini::unpair(&state.store.path, state.gemini.as_ref()).is_err() {
                 ui.set_gemini_note("解除配對失敗，請先停止 Gemini。".into());
                 return;
             }
-            if let Some(conn) = &state.gemini {
+            cancel_retry(&ui, &mut state);
+            if let Some(conn) = &mut state.gemini {
+                conn.restart = false;
                 conn.stop();
                 ui.set_gemini_ready(false);
             }
@@ -195,7 +209,9 @@ pub(super) fn bind(ui: &Desktop, state: &Rc<RefCell<State>>, history: &Rc<RefCel
             let Some(ui) = weak.upgrade() else { return };
             ui.set_gemini_note("".into());
             let mut state = state.borrow_mut();
-            if let Some(connection) = &mut state.gemini {
+            if cancel_retry(&ui, &mut state) {
+                ui.set_gemini_status("已停止".into());
+            } else if let Some(connection) = &mut state.gemini {
                 connection.restart = false;
                 connection.stop();
                 ui.set_gemini_ready(false);
@@ -231,7 +247,30 @@ pub(super) fn bind(ui: &Desktop, state: &Rc<RefCell<State>>, history: &Rc<RefCel
     });
 }
 
+fn cancel_retry(ui: &Desktop, state: &mut State) -> bool {
+    if !state.gemini_retry.cancel() {
+        return false;
+    }
+    state.gemini = None;
+    ui.set_gemini_active(false);
+    ui.set_gemini_ready(false);
+    true
+}
+
 pub(super) fn poll(ui: &Desktop, state: &mut State, history: &RefCell<History>) -> bool {
+    if state.gemini_retry.waiting() {
+        if ui.get_busy() || !state.gemini_retry.take_due(Instant::now()) {
+            return false;
+        }
+        if let Err(error) = start(ui, state, &history.borrow()) {
+            state.gemini = None;
+            state.gemini_retry.cancel();
+            ui.set_gemini_active(false);
+            ui.set_gemini_status(error.to_string().into());
+            reload_mode(ui, state);
+        }
+        return false;
+    }
     let revision = state.revision();
     let Some(conn) = state.gemini.as_mut() else {
         return false;
@@ -242,15 +281,27 @@ pub(super) fn poll(ui: &Desktop, state: &mut State, history: &RefCell<History>) 
     }
     if let Some(result) = conn.finished() {
         let restart = conn.restart && !changed && result.is_ok();
-        state.gemini = None;
-        reload_mode(ui, state);
+        let delay = result
+            .as_ref()
+            .err()
+            .and_then(|error| error.downcast_ref::<crate::gemini::NetworkFailure>())
+            .filter(|_| !changed && !conn.restart)
+            .and_then(|failure| state.gemini_retry.schedule(Instant::now(), failure.0));
+        if delay.is_none() {
+            state.gemini = None;
+            reload_mode(ui, state);
+        }
         ui.set_gemini_ready(false);
-        ui.set_gemini_active(false);
+        ui.set_gemini_active(delay.is_some());
         ui.set_gemini_note("".into());
-        ui.set_gemini_status(match result {
-            Err(error) => error.to_string().into(),
-            Ok(()) if changed => "一般設定已變更，請重新啟動 Gemini。".into(),
-            Ok(()) => "已停止".into(),
+        ui.set_gemini_status(if let Some(delay) = delay {
+            format!("Gemini 連線中斷，約 {:.0} 秒後重試", delay.as_secs_f64()).into()
+        } else {
+            match result {
+                Err(error) => error.to_string().into(),
+                Ok(()) if changed => "一般設定已變更，請重新啟動 Gemini。".into(),
+                Ok(()) => "已停止".into(),
+            }
         });
         if restart && let Err(error) = start(ui, state, &history.borrow()) {
             ui.set_gemini_status(error.to_string().into());
