@@ -222,6 +222,50 @@ pub(super) fn bind(ui: &Desktop, state: &Rc<RefCell<State>>, history: &Rc<RefCel
         });
     }
     let weak = ui.as_weak();
+    let approval_state = state.clone();
+    ui.on_approve_gemini_reauthorization(move || {
+        let Some(ui) = weak.upgrade() else { return };
+        let pending = {
+            let state = approval_state.borrow();
+            state
+                .gemini
+                .as_ref()
+                .filter(|conn| ui.get_gemini_ready() && conn.mode == Mode::HostControl)
+                .and_then(|conn| {
+                    conn.pending_reauthorization()
+                        .map(|id| (conn.domain.clone(), id))
+                })
+        };
+        let Some((domain, id)) = pending else {
+            ui.set_gemini_note("請先從 Gemini 發起連線並開啟重新授權頁。".into());
+            return;
+        };
+        if !super::confirm_warning(
+            &ui,
+            "核准 Gemini 主機控制重新授權",
+            &format!(
+                "確認 {domain} 授權頁的短碼是 {}。\n\n核准後，既有連接器可繼續以目前 Windows 使用者身分執行主機命令。",
+                &id[..8]
+            ),
+        ) {
+            return;
+        }
+        let state = approval_state.borrow();
+        let approved = ui.get_gemini_ready()
+            && state.gemini.as_ref().is_some_and(|conn| {
+                Some(conn.revision) == state.revision() && conn.approve_reauthorization(&id)
+            });
+        ui.set_gemini_note(
+            if approved {
+                "已核准，請回到瀏覽器按「繼續連線」。"
+            } else {
+                "重新授權請求已變更或失效，請重新確認。"
+            }
+            .into(),
+        );
+    });
+
+    let weak = ui.as_weak();
     let state = state.clone();
     ui.on_copy_gemini(move |pair| {
         let Some(ui) = weak.upgrade() else { return };

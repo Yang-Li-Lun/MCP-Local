@@ -420,6 +420,93 @@ async fn pairing_pkce_read_only_mcp_and_refresh() {
         .await,
     )
     .await;
+
+    let page = send(&host_app, &query, "", String::new(), "").await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let earlier = elevated.pending_reauthorization().unwrap();
+    let page = send(&host_app, &query, "", String::new(), "").await;
+    assert_eq!(page.status(), StatusCode::OK);
+    let pending = elevated.pending_reauthorization().unwrap();
+    assert!(!elevated.approve_reauthorization(&earlier));
+    let html = to_bytes(page.into_body(), 8192).await.unwrap();
+    let html = std::str::from_utf8(&html).unwrap();
+    assert!(html.contains("重新授權 Gemini 主機控制"));
+    assert!(html.contains(&format!(r#"name="reauthorization" value="{pending}""#)));
+    assert!(html.contains(&format!("<strong>{}</strong>", &pending[..8])));
+    assert!(!html.contains(r#"name="pin""#));
+    let consent = format!("reauthorization={pending}");
+    let other_client = query.replace(&format!("client_id={client}&"), "client_id=other&");
+    let bad_redirect = query.replace(REDIRECT, &format!("{REDIRECT}-different"));
+    for invalid in [&other_client, &bad_redirect] {
+        assert_eq!(
+            send(&host_app, invalid, "", String::new(), "")
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            send(&host_app, invalid, form, consent.clone(), "")
+                .await
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(
+        send(&host_app, &query, form, consent.clone(), "")
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(elevated.approve_reauthorization(&pending));
+    assert!(elevated.pending_reauthorization().is_none());
+    assert_eq!(
+        send(
+            &host_app,
+            &query.replace("state=123&", "state=changed&"),
+            form,
+            consent.clone(),
+            ""
+        )
+        .await
+        .status(),
+        StatusCode::FORBIDDEN
+    );
+    let response = send(&host_app, &query, form, consent.clone(), "").await;
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    assert_eq!(
+        send(&host_app, &query, form, consent, "").await.status(),
+        StatusCode::FORBIDDEN
+    );
+    let uri = url::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+    let code = uri.query_pairs().find(|(k, _)| k == "code").unwrap().1;
+    let exchange = format!(
+        "grant_type=authorization_code&client_id={client}&code={code}&redirect_uri={REDIRECT}&code_verifier={verifier}"
+    );
+    let reauthorized = read(send(&host_app, "/token", form, exchange, "").await).await;
+    assert_eq!(
+        send(
+            &host_app,
+            "/mcp",
+            json,
+            list.clone(),
+            renewed["access_token"].as_str().unwrap()
+        )
+        .await
+        .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    let tools = read(
+        send(
+            &host_app,
+            "/mcp",
+            json,
+            list.clone(),
+            reauthorized["access_token"].as_str().unwrap(),
+        )
+        .await,
+    )
+    .await;
+    assert_eq!(tools["result"]["tools"].as_array().unwrap().len(), 36);
     let restored = oauth::Auth::open(HOST, &path, [1; 32]).unwrap();
     assert_eq!(restored.mode, Mode::HostControl);
     restored.set_mode(client, Mode::ReadOnly).unwrap();
@@ -431,7 +518,19 @@ async fn pairing_pkce_read_only_mcp_and_refresh() {
     let restored = oauth::Auth::open(HOST, &path, [1; 32]).unwrap();
     assert_eq!(restored.mode, Mode::ReadOnly);
     let app = oauth::routes(restored.clone(), mcp);
-    let next = renewed;
+    let next = reauthorized;
+    assert_eq!(
+        send(
+            &app,
+            "/mcp",
+            json,
+            list.clone(),
+            next["access_token"].as_str().unwrap()
+        )
+        .await
+        .status(),
+        StatusCode::OK
+    );
     restored.revoke().unwrap();
     let last = format!(
         "grant_type=refresh_token&client_id={client}&refresh_token={}",

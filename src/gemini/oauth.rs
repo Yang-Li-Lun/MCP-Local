@@ -39,8 +39,22 @@ pub(super) struct Auth {
 struct Data {
     clients: HashMap<String, Client>,
     pin: Option<(String, Instant)>,
+    reauthorization: Option<Reauthorization>,
     code: Option<(String, Authorization, Instant)>,
     session: Option<Session>,
+}
+
+struct Reauthorization {
+    id: String,
+    request: Authorization,
+    created: Instant,
+    approved: bool,
+}
+
+impl Reauthorization {
+    fn current(&self) -> bool {
+        self.created.elapsed() < Duration::from_secs(300)
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -174,6 +188,28 @@ impl Auth {
         pin
     }
 
+    pub(super) fn pending_reauthorization(&self) -> Option<String> {
+        self.data
+            .lock()
+            .unwrap()
+            .reauthorization
+            .as_ref()
+            .filter(|pending| pending.current() && !pending.approved)
+            .map(|pending| pending.id.clone())
+    }
+
+    pub(super) fn approve_reauthorization(&self, id: &str) -> bool {
+        let mut data = self.data.lock().unwrap();
+        let Some(pending) = data.reauthorization.as_mut() else {
+            return false;
+        };
+        if pending.id != id || !pending.current() || pending.approved {
+            return false;
+        }
+        pending.approved = true;
+        true
+    }
+
     pub(super) fn paired(&self) -> bool {
         self.data.lock().unwrap().session.is_some()
     }
@@ -261,7 +297,7 @@ async fn register(State(auth): State<Shared>, Json(form): Json<Registration>) ->
     Ok((StatusCode::CREATED, Json(result)).into_response())
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, PartialEq)]
 struct Authorization {
     client_id: String,
     redirect_uri: String,
@@ -274,7 +310,12 @@ struct Authorization {
 }
 
 fn valid(auth: &Auth, data: &Data, q: &Authorization) -> bool {
-    auth.mode == Mode::ReadOnly
+    (auth.mode == Mode::ReadOnly
+        || (auth.mode == Mode::HostControl
+            && data
+                .session
+                .as_ref()
+                .is_some_and(|s| s.client == q.client_id)))
         && q.response_type == "code"
         && !q.state.is_empty()
         && q.state.len() <= 4096
@@ -293,19 +334,54 @@ fn valid(auth: &Auth, data: &Data, q: &Authorization) -> bool {
 }
 
 async fn authorize(State(auth): State<Shared>, Query(q): Query<Authorization>) -> Reply {
-    if !valid(&auth, &auth.data.lock().unwrap(), &q) {
+    let mut data = auth.data.lock().unwrap();
+    if !valid(&auth, &data, &q) {
         return Err(invalid("invalid_request"));
     }
-    Ok(Html(r#"<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCP-Local · Gemini</title>
-<style>body{font:17px/1.7 system-ui;max-width:28em;margin:10vh auto;padding:24px;color:#192b3b}input,button{font:inherit;padding:10px;border:1px solid #789;border-radius:6px}button{color:white;background:#1756a3;margin-top:12px}</style>
-<h1>授權 Gemini 唯讀存取</h1><p>同意後，Gemini 可讀取這台電腦上 MCP-Local 已授權的所有共享資料夾。重新啟動後仍保留授權。若要撤銷，請在 MCP-Local 按「解除配對」。</p>
-<p>請確認這是你從 Gemini 發起的連線。在 MCP-Local 按「複製配對碼」，於 5 分鐘內貼到下方。請勿輸入 API 金鑰或 ngrok Authtoken。</p>
-<form method="post"><input type="password" name="pin" placeholder="一次性配對碼" required autocomplete="off" maxlength="16"><br><button>同意並連線</button></form></html>"#).into_response())
+    if auth.mode == Mode::HostControl {
+        let pending = Reauthorization {
+            id: random(),
+            request: q,
+            created: Instant::now(),
+            approved: false,
+        };
+        let page = reauthorization_page(&pending.id, "");
+        data.reauthorization = Some(pending);
+        return Ok(page.into_response());
+    }
+    Ok(authorization_page(
+        "授權 Gemini 唯讀存取",
+        "同意後，Gemini 可讀取這台電腦上 MCP-Local 已授權的所有共享資料夾。",
+        r#"<p>請確認這是你從 Gemini 發起的連線。在 MCP-Local 按「複製配對碼」，於 5 分鐘內貼到下方。請勿輸入 API 金鑰或 ngrok Authtoken。</p>
+<form method="post"><input type="password" name="pin" placeholder="一次性配對碼" required autocomplete="off" maxlength="16"><br><button>同意並連線</button></form>"#,
+    ).into_response())
+}
+
+fn authorization_page(title: &str, description: &str, body: &str) -> Html<String> {
+    Html(format!(
+        r#"<!doctype html><html lang="zh-Hant"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MCP-Local · Gemini</title>
+<style>body{{font:17px/1.7 system-ui;max-width:28em;margin:10vh auto;padding:24px;color:#192b3b}}input,button{{font:inherit;padding:10px;border:1px solid #789;border-radius:6px}}button{{color:white;background:#1756a3;margin-top:12px}}</style>
+<h1>{title}</h1><p>{description}重新啟動後仍保留授權。若要撤銷，請在 MCP-Local 按「解除配對」。</p>
+{body}</html>"#
+    ))
+}
+
+fn reauthorization_page(id: &str, status: &str) -> Html<String> {
+    let short = &id[..8];
+    authorization_page(
+        "重新授權 Gemini 主機控制",
+        "同意後，既有的 Gemini 連接器可繼續以目前 Windows 使用者身分執行主機命令，無 Windows Sandbox 隔離。",
+        &format!(
+            r#"<p>請在 MCP-Local 的 Gemini 設定按「核准重新授權」，確認視窗顯示的短碼是 <strong>{short}</strong>。在桌面核准後，回到此頁繼續連線。</p>
+{status}<form method="post"><input type="hidden" name="reauthorization" value="{id}"><button>繼續連線</button></form>"#
+        ),
+    )
 }
 
 #[derive(Deserialize)]
 struct Consent {
-    pin: String,
+    pin: Option<String>,
+    reauthorization: Option<String>,
 }
 
 async fn consent(
@@ -320,18 +396,38 @@ async fn consent(
     {
         return Err(invalid("invalid_request"));
     }
-    if !data
-        .pin
-        .as_ref()
-        .is_some_and(|(pin, time)| time.elapsed() < Duration::from_secs(300) && pin == &form.pin)
-    {
-        return Ok((
-            StatusCode::FORBIDDEN,
-            "配對碼不符或過期。請回上一頁，從 MCP-Local 重新複製配對碼。",
-        )
-            .into_response());
+    if auth.mode == Mode::HostControl {
+        let Some(pending) = data.reauthorization.as_ref().filter(|pending| {
+            pending.current()
+                && pending.request == q
+                && Some(&pending.id) == form.reauthorization.as_ref()
+        }) else {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                "重新授權請求已失效。請回 Gemini 重新發起連線。",
+            )
+                .into_response());
+        };
+        if !pending.approved {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                reauthorization_page(&pending.id, "<p>請先在 MCP-Local 核准這次重新授權。</p>"),
+            )
+                .into_response());
+        }
+        data.reauthorization = None;
+    } else {
+        if !data.pin.as_ref().is_some_and(|(pin, time)| {
+            time.elapsed() < Duration::from_secs(300) && Some(pin) == form.pin.as_ref()
+        }) {
+            return Ok((
+                StatusCode::FORBIDDEN,
+                "配對碼不符或過期。請回上一頁，從 MCP-Local 重新複製配對碼。",
+            )
+                .into_response());
+        }
+        data.pin = None;
     }
-    data.pin = None;
     let code = random();
     let mut redirect = Url::parse(&q.redirect_uri).map_err(|_| invalid("invalid_redirect_uri"))?;
     redirect

@@ -485,6 +485,12 @@ impl Connection {
     pub fn pair(&self) -> Zeroizing<String> {
         self.auth.pair()
     }
+    pub fn pending_reauthorization(&self) -> Option<String> {
+        self.auth.pending_reauthorization()
+    }
+    pub fn approve_reauthorization(&self, id: &str) -> bool {
+        self.auth.approve_reauthorization(id)
+    }
     pub fn stop(&self) {
         self.cancel.cancel()
     }

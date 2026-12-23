@@ -313,6 +313,7 @@ export component Desktop inherits Window {
     in property <int> gemini-mode;
     in-out property <int> gemini-draft;
     callback copy-gemini(bool);
+    callback approve-gemini-reauthorization();
     in-out property <string> file-mib;
     in-out property <string> scan-mib;
     in-out property <string> scan-files;
@@ -604,6 +605,7 @@ export component Desktop inherits Window {
                                                 alignment: start;
                                                 if root.gemini-ready: Button { text: "複製網址"; clicked => { root.copy-gemini(false); } }
                                                 if root.gemini-ready && root.gemini-mode == 0: Button { text: "複製配對碼"; clicked => { root.copy-gemini(true); } }
+                                                if root.gemini-ready && root.gemini-mode == 2 && root.gemini-paired: Button { text: "核准重新授權"; clicked => { root.approve-gemini-reauthorization(); } }
                                                 Button { text: "解除配對"; clicked => { root.unpair-gemini(); } }
                                             }
                                             if root.gemini-note != "": Text { text: root.gemini-note; wrap: word-wrap; }
